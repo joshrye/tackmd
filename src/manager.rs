@@ -778,6 +778,7 @@ struct Manager {
     icons: Icons,
     brushes: Brushes,
     orig_edit_proc: Option<WNDPROCFunction>,
+    search_focused: bool,
     custom_colors: [u32; 16],
     preview_lines: u8,
     cached_preview_lines: u8,
@@ -811,6 +812,7 @@ impl Default for Manager {
             icons: Icons::default(),
             brushes: Brushes::default(),
             orig_edit_proc: None,
+            search_focused: false,
             preview_lines: storage::DEFAULT_PREVIEW_LINES,
             cached_preview_lines: storage::DEFAULT_PREVIEW_LINES,
             custom_colors: [
@@ -854,6 +856,8 @@ unsafe extern "system" fn search_edit_proc(
     let orig = with_manager(parent, |state| state.orig_edit_proc).flatten();
     match msg {
         WM_SETFOCUS | WM_KILLFOCUS => {
+            let focused = msg == WM_SETFOCUS;
+            with_manager(parent, |s| s.search_focused = focused);
             if let Some(proc) = orig {
                 let res = unsafe { CallWindowProcW(Some(proc), hwnd, msg, wp, lp) };
                 let box_rect = with_manager(parent, |s| s.layout.search_box);
@@ -861,6 +865,35 @@ unsafe extern "system" fn search_edit_proc(
                     unsafe {
                         InvalidateRect(parent, &r, 0);
                     }
+                }
+                if text(hwnd).is_empty() {
+                    unsafe {
+                        InvalidateRect(hwnd, null(), 1);
+                        if focused {
+                            UpdateWindow(hwnd);
+                        }
+                    }
+                }
+                return res;
+            }
+        }
+        WM_ERASEBKGND => {
+            let dc = wp as HDC;
+            if !dc.is_null()
+                && let Some(brush) = with_manager(parent, |s| s.brushes.brush(SEARCH_BG))
+            {
+                let rect = client_rect(hwnd);
+                unsafe {
+                    FillRect(dc, &rect, brush);
+                }
+                return 1;
+            }
+        }
+        WM_SETTEXT => {
+            if let Some(proc) = orig {
+                let res = unsafe { CallWindowProcW(Some(proc), hwnd, msg, wp, lp) };
+                unsafe {
+                    InvalidateRect(hwnd, null(), 1);
                 }
                 return res;
             }
@@ -902,9 +935,16 @@ unsafe extern "system" fn search_edit_proc(
         WM_PAINT => {
             if let Some(proc) = orig {
                 let res = unsafe { CallWindowProcW(Some(proc), hwnd, msg, wp, lp) };
-                if text(hwnd).is_empty() {
+                let focused = with_manager(parent, |s| s.search_focused)
+                    .unwrap_or_else(|| unsafe { GetFocus() == hwnd });
+                if text(hwnd).is_empty() && !focused {
                     let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
-                    let dc = unsafe { GetDC(hwnd) };
+                    let custom_dc = wp as HDC;
+                    let dc = if !custom_dc.is_null() {
+                        custom_dc
+                    } else {
+                        unsafe { GetDC(hwnd) }
+                    };
                     if !dc.is_null() {
                         let rect = client_rect(hwnd);
                         let font = with_manager(parent, |s| {
@@ -933,7 +973,9 @@ unsafe extern "system" fn search_edit_proc(
                                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
                             );
                             RestoreDC(dc, saved);
-                            ReleaseDC(hwnd, dc);
+                            if custom_dc.is_null() {
+                                ReleaseDC(hwnd, dc);
+                            }
                         }
                     }
                 }
@@ -1040,7 +1082,14 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     GetCursorPos(&mut pt);
                     ScreenToClient(hwnd, &mut pt);
                 }
-                let hit = with_manager(hwnd, |s| hit_test(s, hwnd, pt.x, pt.y)).flatten();
+                let (hit, over_search_input) = with_manager(hwnd, |s| {
+                    let hit = hit_test(s, hwnd, pt.x, pt.y);
+                    let over_search = hit.is_none()
+                        && unsafe { PtInRect(&s.layout.search_box, pt) != 0 }
+                        && pt.x >= s.layout.search_edit.left;
+                    (hit, over_search)
+                })
+                .unwrap_or((None, false));
                 let cursor_id = match hit {
                     Some(
                         HitTarget::NewNoteBtn
@@ -1051,6 +1100,7 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                         | HitTarget::TagRow(_)
                         | HitTarget::CardPin(_),
                     ) => IDC_HAND,
+                    None if over_search_input => IDC_IBEAM,
                     _ => IDC_ARROW,
                 };
                 unsafe {
@@ -1858,9 +1908,24 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
 }
 
 fn on_left_down(hwnd: HWND, x: i32, y: i32) {
-    let drag_started = with_manager(hwnd, |state| {
+    enum DownFocus {
+        Manager,
+        Search,
+        Keep,
+    }
+
+    let (drag_started, down_focus) = with_manager(hwnd, |state| {
         let hit = hit_test(state, hwnd, x, y);
         state.pressed = hit;
+        let down_focus = if hit == Some(HitTarget::SearchClear) {
+            DownFocus::Keep
+        } else if hit.is_none()
+            && unsafe { PtInRect(&state.layout.search_box, POINT { x, y }) != 0 }
+        {
+            DownFocus::Search
+        } else {
+            DownFocus::Manager
+        };
         if hit == Some(HitTarget::GridScrollbar) {
             let thumb = state.layout.grid_scroll_thumb;
             if y >= thumb.top && y <= thumb.bottom {
@@ -1880,7 +1945,7 @@ fn on_left_down(hwnd: HWND, x: i32, y: i32) {
             unsafe {
                 SetCapture(hwnd);
             }
-            return true;
+            return (true, down_focus);
         }
         if hit.is_none() {
             let in_grid = unsafe {
@@ -1899,9 +1964,9 @@ fn on_left_down(hwnd: HWND, x: i32, y: i32) {
         unsafe {
             InvalidateRect(hwnd, null(), 0);
         }
-        false
+        (false, down_focus)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, DownFocus::Manager));
 
     if drag_started {
         recompute_layout(hwnd);
@@ -1909,8 +1974,19 @@ fn on_left_down(hwnd: HWND, x: i32, y: i32) {
             InvalidateRect(hwnd, null(), 0);
         }
     }
-    unsafe {
-        SetFocus(hwnd);
+    match down_focus {
+        DownFocus::Manager => unsafe {
+            SetFocus(hwnd);
+        },
+        DownFocus::Search => {
+            let search = item(hwnd, FILTER);
+            if !search.is_null() {
+                unsafe {
+                    SetFocus(search);
+                }
+            }
+        }
+        DownFocus::Keep => {}
     }
 }
 
@@ -2981,7 +3057,7 @@ fn paint_manager(hwnd: HWND) {
             width,
             height,
             dpi,
-            search_focused,
+            state.search_focused || search_focused,
             search_has_text,
             &mut |note| {
                 if note.open {
@@ -7746,5 +7822,158 @@ mod tests {
         assert!(pinned_ink > unpinned_ink);
         assert!(pinned_text > 0);
         assert_eq!(pinned_amber, 0);
+    }
+
+    #[test]
+    fn search_placeholder_hides_on_first_focus_and_stays_hidden_on_mouse_leave() {
+        let class = w!("tackmd.ManagerSearchPlaceholderTest");
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let spec = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(manager_proc),
+            hInstance: hinstance,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        unsafe {
+            assert_ne!(RegisterClassW(&spec), 0);
+        }
+        let hwnd = create_manager_window(class);
+        assert!(!hwnd.is_null());
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+        }
+
+        let search = item(hwnd, FILTER);
+        assert!(!search.is_null());
+        unsafe {
+            UpdateWindow(search);
+        }
+
+        let mut buffer = BackBuffer::default();
+        let search_rect = client_rect(search);
+        let w = search_rect.right;
+        let h = search_rect.bottom;
+        assert!(w > 0 && h > 0);
+        let bg_rgb = to_dib_pixel(SEARCH_BG) & 0x00ff_ffff;
+
+        let count_non_bg = |buf: &mut BackBuffer| -> usize {
+            let screen = unsafe { GetDC(null_mut()) };
+            let dc = buf.begin(screen, w, h).expect("create back buffer");
+            unsafe {
+                SendMessageW(search, WM_ERASEBKGND, dc as WPARAM, 0);
+                SendMessageW(search, WM_PAINT, dc as WPARAM, 0);
+                ReleaseDC(null_mut(), screen);
+            }
+            buf.pixels()
+                .iter()
+                .filter(|&&px| (px & 0x00ff_ffff) != bg_rgb)
+                .count()
+        };
+
+        assert!(!with_manager(hwnd, |s| s.search_focused).unwrap());
+        assert!(
+            count_non_bg(&mut buffer) > 0,
+            "unfocused empty search box should paint placeholder"
+        );
+
+        unsafe {
+            SendMessageW(search, WM_SETFOCUS, 0, 0);
+            assert_eq!(
+                GetUpdateRect(search, null_mut(), 0),
+                0,
+                "focusing search edit should immediately update its client area"
+            );
+        }
+        assert!(with_manager(hwnd, |s| s.search_focused).unwrap());
+        assert_eq!(
+            count_non_bg(&mut buffer),
+            0,
+            "single focus should hide search placeholder"
+        );
+
+        unsafe {
+            SendMessageW(search, WM_MOUSEMOVE, 0, 0);
+            SendMessageW(search, WM_MOUSELEAVE, 0, 0);
+        }
+        assert!(with_manager(hwnd, |s| s.search_focused).unwrap());
+        assert_eq!(
+            count_non_bg(&mut buffer),
+            0,
+            "placeholder must remain hidden when cursor leaves focused search box"
+        );
+
+        unsafe {
+            SendMessageW(search, WM_KILLFOCUS, 0, 0);
+            assert_ne!(
+                GetUpdateRect(search, null_mut(), 0),
+                0,
+                "losing focus while empty should invalidate search edit to show placeholder"
+            );
+            UpdateWindow(search);
+        }
+        assert!(!with_manager(hwnd, |s| s.search_focused).unwrap());
+        assert!(
+            count_non_bg(&mut buffer) > 0,
+            "placeholder should reappear once search box loses focus while empty"
+        );
+
+        set_text(search, "query");
+        unsafe {
+            UpdateWindow(search);
+        }
+        set_text(search, "");
+        unsafe {
+            assert_ne!(
+                GetUpdateRect(search, null_mut(), 0),
+                0,
+                "clearing unfocused search text should invalidate search edit"
+            );
+            UpdateWindow(search);
+        }
+        assert!(
+            count_non_bg(&mut buffer) > 0,
+            "placeholder should show after clearing unfocused search text"
+        );
+
+        unsafe {
+            if SetForegroundWindow(hwnd) != 0 {
+                let (box_pad_pt, clear_pt, grid_pt) = with_manager(hwnd, |s| {
+                    let b = s.layout.search_box;
+                    let c = s.layout.search_clear;
+                    let g = s.layout.grid_rect;
+                    (
+                        (b.left + 6, (b.top + b.bottom) / 2),
+                        ((c.left + c.right) / 2, (c.top + c.bottom) / 2),
+                        (g.left + 10, g.top + 10),
+                    )
+                })
+                .unwrap();
+
+                on_left_down(hwnd, box_pad_pt.0, box_pad_pt.1);
+                assert_eq!(GetFocus(), search);
+                assert_eq!(count_non_bg(&mut buffer), 0);
+
+                on_left_down(hwnd, clear_pt.0, clear_pt.1);
+                assert_eq!(GetFocus(), search);
+
+                on_left_down(hwnd, grid_pt.0, grid_pt.1);
+                assert_eq!(GetFocus(), hwnd);
+                UpdateWindow(search);
+                assert!(count_non_bg(&mut buffer) > 0);
+            }
+            DestroyWindow(hwnd);
+            UnregisterClassW(class, hinstance);
+        }
     }
 }
