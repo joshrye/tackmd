@@ -3,6 +3,7 @@ use crate::{
     images::{self, Images},
     manager,
     storage::{self, Mode, State, Store, Watcher},
+    tags,
     win::*,
 };
 use std::{
@@ -570,9 +571,9 @@ impl App {
             }
             return Ok(());
         }
-        if !storage::safe_relative(relative) || !storage::is_note(relative) {
+        if !storage::note_filename(relative) {
             return Err(io::Error::other(
-                "Choose a Markdown file in the notes folder.",
+                "Choose a Markdown file in the note storage location.",
             ));
         }
         let path = self.store.root.join(relative);
@@ -609,12 +610,14 @@ impl App {
             state.y = state.y.min((work.bottom - state.h).max(work.top));
         }
         state.visible = true;
+        let mut editor = Editor::new(text);
+        editor.select(tags::body_start(&editor.text), false);
         let note = Note {
             controller: self.controller,
             path,
             title,
             state,
-            editor: Editor::new(text),
+            editor,
             dpi,
             focused: false,
             desktop: null_mut(),
@@ -741,8 +744,11 @@ impl App {
         Ok(())
     }
 
-    pub fn new_note(&mut self, folder: &Path, title: Option<&str>) -> io::Result<PathBuf> {
-        let mut path;
+    pub fn new_note(&mut self, title: Option<&str>, tags: &[String]) -> io::Result<PathBuf> {
+        use std::io::Write;
+        let initial = tags::edit("", tags)
+            .map(|(_, line)| line)
+            .unwrap_or_default();
         let title = title
             .map(|name| storage::name(name.strip_suffix(".md").unwrap_or(name)))
             .transpose()?;
@@ -754,13 +760,24 @@ impl App {
                     format!("New note {index}")
                 }
             });
-            path = folder.join(format!("{filename}.md"));
+            let path = PathBuf::from(format!("{filename}.md"));
+            let absolute = self.store.root.join(&path);
             match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(self.store.root.join(&path))
+                .open(&absolute)
             {
-                Ok(_) => {
+                Ok(mut file) => {
+                    if !initial.is_empty()
+                        && let Err(error) = file
+                            .write_all(initial.as_bytes())
+                            .and_then(|_| file.sync_all())
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(absolute);
+                        return Err(error);
+                    }
+                    drop(file);
                     self.show_note(&path, true)?;
                     manager::refresh_soon(self.manager);
                     return Ok(path);
@@ -818,19 +835,15 @@ impl App {
                 return;
             }
         };
-        let changed = |path: &Path| {
+        let is_changed = |path: &Path| {
             paths.as_ref().is_none_or(|paths| {
-                paths.iter().any(|item| {
-                    item.as_os_str().eq_ignore_ascii_case(path.as_os_str())
-                        || path
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .starts_with(&format!("{}\\", item.to_string_lossy().to_lowercase()))
-                })
+                paths
+                    .iter()
+                    .any(|item| item.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
             })
         };
         for (path, &hwnd) in &self.notes {
-            if changed(path) {
+            if is_changed(path) {
                 with_note(hwnd, |note| note.reload(hwnd));
             }
         }
@@ -850,24 +863,17 @@ impl App {
                 }
             }
         }
-        if paths.as_ref().is_none_or(|paths| {
-            paths.iter().any(|path| {
-                !asset(path)
-                    && !path
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with(".tackmd-"))
-            })
-        }) {
+        if paths
+            .as_ref()
+            .is_none_or(|paths| paths.iter().any(|path| storage::note_filename(path)))
+        {
             manager::refresh_soon(self.manager);
         }
     }
 
     fn set_all(&mut self) -> io::Result<()> {
         if self.notes.is_empty() {
-            let mut folders = Vec::new();
-            let mut notes = Vec::new();
-            storage::scan(&self.store.root, Path::new(""), &mut folders, &mut notes)?;
-            for path in notes {
+            for path in storage::note_files(&self.store.root)? {
                 self.show_note(&path, false)?;
             }
         } else {
@@ -908,25 +914,51 @@ impl App {
         Ok(())
     }
 
-    pub fn rename(&mut self, old: &Path, new: &Path) -> io::Result<()> {
-        let source = self.store.root.join(old);
-        let target = self.store.root.join(new);
-        let affected: Vec<_> = self
-            .notes
-            .iter()
-            .filter(|(path, _)| path.starts_with(old))
-            .map(|(path, &hwnd)| (path.clone(), hwnd))
-            .collect();
-        for (_, hwnd) in &affected {
-            with_note(*hwnd, |note| note.save(*hwnd)).unwrap()?;
+    pub fn edit_tags(&mut self, path: &Path, tags: &[String]) -> io::Result<()> {
+        if let Some(&hwnd) = self.notes.get(path) {
+            return with_note(hwnd, |note| {
+                note.save(hwnd)?;
+                note.reload(hwnd);
+                if let Some((range, value)) = tags::edit(&note.editor.text, tags) {
+                    let adjusted = |position: usize| {
+                        if position < range.start {
+                            position
+                        } else if position >= range.end {
+                            position - range.len() + value.len()
+                        } else {
+                            range.start + value.len()
+                        }
+                    };
+                    let cursor = adjusted(note.editor.cursor);
+                    let anchor = adjusted(note.editor.anchor);
+                    if note.editor.replace(range, &value) {
+                        note.editor.select(anchor, false);
+                        note.editor.select(cursor, true);
+                        refresh_editor(hwnd, note, true, false);
+                        note.save(hwnd)?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
         }
-        let assets = if source.is_file() && old.parent() != new.parent() {
-            images::copy_assets(&source, &target)?
-        } else {
-            Vec::new()
-        };
-        let source = wide(&source);
-        let target = wide(&target);
+        let path = self.store.root.join(path);
+        let mut text = fs::read_to_string(&path)?;
+        if let Some((range, value)) = tags::edit(&text, tags) {
+            text.replace_range(range, &value);
+            storage::atomic_write(&path, text.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn rename(&mut self, old: &Path, new: &Path) -> io::Result<()> {
+        let hwnd = self.notes.get(old).copied();
+        if let Some(hwnd) = hwnd {
+            with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
+        }
+        let source = wide(self.store.root.join(old));
+        let destination = self.store.root.join(new);
+        let target = wide(&destination);
         if unsafe {
             windows_sys::Win32::Storage::FileSystem::MoveFileExW(
                 source.as_ptr(),
@@ -935,31 +967,18 @@ impl App {
             )
         } == 0
         {
-            let error = last_error();
-            for file in assets {
-                let _ = fs::remove_file(file);
-            }
-            return Err(error);
+            return Err(last_error());
         }
-        let stored: Vec<_> = self
-            .store
-            .states
-            .keys()
-            .filter(|path| path.starts_with(old))
-            .cloned()
-            .collect();
-        for path in stored {
-            let state = self.store.states.remove(&path).unwrap();
-            self.store.states.insert(remap(&path, old, new), state);
+        if let Some(state) = self.store.states.remove(old) {
+            self.store.states.insert(new.to_owned(), state);
         }
-        for (path, hwnd) in affected {
-            let next = remap(&path, old, new);
-            self.notes.remove(&path);
-            self.notes.insert(next.clone(), hwnd);
+        if let Some(hwnd) = hwnd {
+            self.notes.remove(old);
+            self.notes.insert(new.to_owned(), hwnd);
             with_note(hwnd, |note| {
-                note.path = self.store.root.join(&next);
+                note.path = destination;
                 note.disk_stamp = note.disk_stamp();
-                note.title = next
+                note.title = new
                     .file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()
@@ -971,35 +990,22 @@ impl App {
                 }
             });
         }
-        GDI.with(|cell| cell.borrow_mut().images.invalidate());
         self.mark_state();
         Ok(())
     }
 
     pub fn delete(&mut self, path: &Path) -> io::Result<()> {
-        let full_path = self.store.root.join(path);
-        if full_path.is_dir() {
-            return fs::remove_dir(full_path);
-        }
         if let Some(&hwnd) = self.notes.get(path) {
             with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
         }
-        fs::remove_file(full_path)?;
+        fs::remove_file(self.store.root.join(path))?;
         if let Some(hwnd) = self.notes.remove(path) {
             destroy_note(hwnd);
+            GDI.with(|cell| cell.borrow_mut().images.hide(hwnd));
         }
         self.store.states.remove(path);
         self.mark_state();
         Ok(())
-    }
-}
-
-fn remap(path: &Path, old: &Path, new: &Path) -> PathBuf {
-    let tail = path.strip_prefix(old).unwrap();
-    if tail.as_os_str().is_empty() {
-        new.to_owned()
-    } else {
-        new.join(tail)
     }
 }
 
@@ -1189,10 +1195,7 @@ fn report(hwnd: HWND, result: Option<io::Result<()>>) {
 
 fn menu_command(hwnd: HWND, command: u32) {
     match command {
-        MENU_NEW => report(
-            hwnd,
-            with_app(|app| app.new_note(Path::new(""), None).map(|_| ())),
-        ),
+        MENU_NEW => report(hwnd, with_app(|app| app.new_note(None, &[]).map(|_| ()))),
         MENU_MANAGER => {
             manager::open();
         }

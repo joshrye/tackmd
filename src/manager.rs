@@ -1,13 +1,13 @@
 use crate::{
     app::{App, with_app},
-    storage,
+    storage, tags,
     win::*,
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::BTreeSet,
     ffi::OsString,
-    fs, io,
+    io,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -33,13 +33,12 @@ const FORM: *const u16 = w!("tackmd.Form");
 const REFRESH: u32 = WM_APP + 20;
 const REFRESH_TIMER: usize = 20;
 const FILTER: u16 = 101;
-const TREE: u16 = 102;
+const TAGS: u16 = 102;
 const NOTES: u16 = 103;
 const SHOW: u16 = 104;
 const NEW_NOTE: u16 = 105;
-const NEW_FOLDER: u16 = 106;
+const EDIT_TAGS: u16 = 106;
 const RENAME: u16 = 107;
-const MOVE: u16 = 108;
 const DELETE: u16 = 109;
 const SETTINGS: u16 = 110;
 const VALUE: u16 = 120;
@@ -80,13 +79,6 @@ pub fn open() {
         }
         return;
     }
-    unsafe {
-        let common = INITCOMMONCONTROLSEX {
-            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TREEVIEW_CLASSES,
-        };
-        InitCommonControlsEx(&common);
-    }
     let owner = with_app(|app| app.controller).unwrap();
     let window = create_window(
         MANAGER,
@@ -102,7 +94,7 @@ pub fn open() {
         return;
     }
     with_app(|app| app.manager = window);
-    refresh(window);
+    refresh(window, None);
     unsafe {
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
@@ -224,7 +216,7 @@ fn manager_layout(hwnd: HWND) {
     let left = (rect.right / 3).clamp(s(130), s(218));
     let content = rect.bottom - s(98);
     move_control(hwnd, FILTER, s(12), s(12), rect.right - s(24), s(24));
-    move_control(hwnd, TREE, s(12), s(48), left - s(18), content);
+    move_control(hwnd, TAGS, s(12), s(48), left - s(18), content);
     move_control(
         hwnd,
         NOTES,
@@ -233,8 +225,8 @@ fn manager_layout(hwnd: HWND) {
         rect.right - left - s(18),
         content,
     );
-    let width = (rect.right - s(60)) / 7;
-    for (index, id) in [SHOW, NEW_NOTE, NEW_FOLDER, RENAME, MOVE, DELETE, SETTINGS]
+    let width = (rect.right - s(54)) / 6;
+    for (index, id) in [SHOW, NEW_NOTE, EDIT_TAGS, RENAME, DELETE, SETTINGS]
         .into_iter()
         .enumerate()
     {
@@ -249,11 +241,15 @@ fn manager_layout(hwnd: HWND) {
     }
 }
 
+struct NoteEntry {
+    path: PathBuf,
+    tags: Vec<String>,
+}
+
 #[derive(Default)]
 struct Manager {
-    folder: PathBuf,
-    folders: Vec<(HTREEITEM, PathBuf)>,
-    paths: Vec<PathBuf>,
+    tags: Vec<String>,
+    notes: Vec<NoteEntry>,
     visible: Vec<usize>,
 }
 
@@ -289,16 +285,16 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     filter,
                     EM_SETCUEBANNER,
                     1,
-                    w!("Filter note titles across all folders") as LPARAM,
+                    w!("Filter by title or #tag") as LPARAM,
                 );
             }
             child(
                 hwnd,
-                WC_TREEVIEWW,
+                w!("LISTBOX"),
                 "",
-                WS_TABSTOP | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS,
+                LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32 | WS_VSCROLL | WS_TABSTOP,
                 WS_EX_CLIENTEDGE,
-                TREE,
+                TAGS,
             );
             child(
                 hwnd,
@@ -311,9 +307,8 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             for (id, name) in [
                 (SHOW, "Show"),
                 (NEW_NOTE, "New note"),
-                (NEW_FOLDER, "New folder"),
+                (EDIT_TAGS, "Edit tags"),
                 (RENAME, "Rename"),
-                (MOVE, "Move"),
                 (DELETE, "Delete"),
                 (SETTINGS, "Settings"),
             ] {
@@ -323,34 +318,11 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             manager_layout(hwnd);
             return 0;
         }
-        WM_NOTIFY if wp == usize::from(TREE) => {
-            let data = unsafe { &*(lp as *const NMTREEVIEWW) };
-            if data.hdr.code == TVN_SELCHANGEDW {
-                let changed = with_manager(hwnd, |state| {
-                    if let Some((_, path)) = state
-                        .folders
-                        .iter()
-                        .find(|(handle, _)| *handle == data.itemNew.hItem)
-                    {
-                        state.folder = path.clone();
-                    }
-                })
-                .is_some();
-                if changed {
-                    let filter = item(hwnd, FILTER);
-                    if !text(filter).is_empty() {
-                        set_text(filter, "");
-                    }
-                    populate(hwnd);
-                }
-            }
-            return 0;
-        }
         WM_COMMAND => {
             let id = wp as u16;
             let notice = (wp >> 16) as u16 as u32;
             match (id, notice) {
-                (FILTER, EN_CHANGE) => populate(hwnd),
+                (FILTER, EN_CHANGE) | (TAGS, LBN_SELCHANGE) => populate(hwnd),
                 (NOTES, value) if value == LBN_SELCHANGE => update_buttons(hwnd),
                 (NOTES, value) if value == LBN_DBLCLK => execute(hwnd, SHOW),
                 (SHOW..=SETTINGS, BN_CLICKED) => execute(hwnd, id),
@@ -368,7 +340,7 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             unsafe {
                 KillTimer(hwnd, REFRESH_TIMER);
             }
-            refresh(hwnd);
+            refresh(hwnd, selection(hwnd));
             return 0;
         }
         WM_SIZE => {
@@ -440,131 +412,131 @@ fn dpi_change(hwnd: HWND, lp: LPARAM) {
     apply_font(hwnd);
 }
 
-fn refresh(hwnd: HWND) {
+const ALL_NOTES: usize = 0;
+const UNTAGGED: usize = 1;
+const FIRST_TAG: usize = 2;
+
+fn list_index(hwnd: HWND, control: u16) -> usize {
+    unsafe { SendMessageW(item(hwnd, control), LB_GETCURSEL, 0, 0) as usize }
+}
+
+fn list_add(list: HWND, label: &str) -> bool {
+    let label = wide(label);
+    unsafe { SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as LPARAM) >= 0 }
+}
+
+fn refresh(hwnd: HWND, selected: Option<PathBuf>) {
     let Some(root) = with_app(|app| app.store.root.clone()) else {
         return;
     };
-    let mut folders = Vec::new();
-    let mut notes = Vec::new();
-    if let Err(err) = storage::scan(&root, Path::new(""), &mut folders, &mut notes) {
-        error(hwnd, err);
-        return;
-    }
-    folders.sort_unstable();
-    notes.sort_unstable();
-    let selected = selection(hwnd).0;
-    let tree = item(hwnd, TREE);
+    let paths = match storage::note_files(&root) {
+        Ok(paths) => paths,
+        Err(err) => {
+            error(hwnd, err);
+            return;
+        }
+    };
+    let notes: Vec<_> = paths
+        .into_iter()
+        .map(|path| {
+            let tags = storage::read_tags(&root.join(&path)).unwrap_or_default();
+            NoteEntry { path, tags }
+        })
+        .collect();
+    let tags = notes
+        .iter()
+        .flat_map(|note| note.tags.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let list = item(hwnd, TAGS);
+    let index = list_index(hwnd, TAGS);
     with_manager(hwnd, |state| {
-        unsafe {
-            SendMessageW(tree, WM_SETREDRAW, 0, 0);
-            SendMessageW(tree, TVM_DELETEITEM, 0, TVI_ROOT as LPARAM);
-        }
-        state.folders.clear();
-        state.paths = notes;
+        let old = index
+            .checked_sub(FIRST_TAG)
+            .and_then(|i| state.tags.get(i))
+            .cloned();
+        state.notes = notes;
         state.visible.clear();
-        let mut handles = BTreeMap::new();
-        let root_handle = tree_node(tree, TVI_ROOT, "All folders");
-        handles.insert(PathBuf::new(), root_handle);
-        state.folders.push((root_handle, PathBuf::new()));
-        for path in folders {
-            let Some(&parent) = path.parent().and_then(|parent| handles.get(parent)) else {
-                continue;
-            };
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let handle = tree_node(tree, parent, &name);
-            handles.insert(path.clone(), handle);
-            state.folders.push((handle, path));
-        }
-        let selection = handles.get(&state.folder).copied().unwrap_or_else(|| {
-            state.folder.clear();
-            root_handle
-        });
+        state.tags.clear();
         unsafe {
-            SendMessageW(
-                tree,
-                TVM_EXPAND,
-                TVE_EXPAND as WPARAM,
-                root_handle as LPARAM,
-            );
-            SendMessageW(
-                tree,
-                TVM_SELECTITEM,
-                TVGN_CARET as WPARAM,
-                selection as LPARAM,
-            );
-            SendMessageW(tree, WM_SETREDRAW, 1, 0);
-            InvalidateRect(tree, null(), 1);
+            SendMessageW(list, WM_SETREDRAW, 0, 0);
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        }
+        list_add(list, "All notes");
+        list_add(list, "Untagged");
+        let mut next = if index == UNTAGGED {
+            UNTAGGED
+        } else {
+            ALL_NOTES
+        };
+        for tag in tags {
+            if list_add(list, &format!("#{tag}")) {
+                if old.as_ref() == Some(&tag) {
+                    next = FIRST_TAG + state.tags.len();
+                }
+                state.tags.push(tag);
+            }
+        }
+        unsafe {
+            SendMessageW(list, LB_SETCURSEL, next, 0);
+            SendMessageW(list, WM_SETREDRAW, 1, 0);
+            InvalidateRect(list, null(), 1);
         }
     });
     populate_with_selection(hwnd, selected);
 }
 
-fn tree_node(tree: HWND, parent: HTREEITEM, name: &str) -> HTREEITEM {
-    let mut name = wide(name);
-    let mut insert = TVINSERTSTRUCTW {
-        hParent: parent,
-        hInsertAfter: TVI_LAST,
-        ..Default::default()
-    };
-    insert.Anonymous.item = TVITEMW {
-        mask: TVIF_TEXT,
-        pszText: name.as_mut_ptr(),
-        ..Default::default()
-    };
-    unsafe {
-        SendMessageW(
-            tree,
-            TVM_INSERTITEMW,
-            0,
-            (&insert as *const TVINSERTSTRUCTW) as LPARAM,
-        ) as HTREEITEM
-    }
-}
-
 fn populate(hwnd: HWND) {
-    populate_with_selection(hwnd, selection(hwnd).0);
+    populate_with_selection(hwnd, selection(hwnd));
 }
 
 fn populate_with_selection(hwnd: HWND, selected: Option<PathBuf>) {
-    let query = text(item(hwnd, FILTER)).trim().to_lowercase();
+    let query = text(item(hwnd, FILTER)).to_lowercase();
     let list = item(hwnd, NOTES);
+    let index = list_index(hwnd, TAGS);
     with_app(|app| {
         with_manager(hwnd, |state| {
+            let selected_tag = index.checked_sub(FIRST_TAG).and_then(|i| state.tags.get(i));
             state.visible.clear();
             let mut next = None;
             unsafe {
                 SendMessageW(list, WM_SETREDRAW, 0, 0);
                 SendMessageW(list, LB_RESETCONTENT, 0, 0);
             }
-            for (index, path) in state.paths.iter().enumerate() {
-                let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                if !query.is_empty() {
-                    if !name.to_lowercase().contains(&query) {
-                        continue;
-                    }
-                } else if !state.folder.as_os_str().is_empty()
-                    && path.parent() != Some(state.folder.as_path())
+            for (i, note) in state.notes.iter().enumerate() {
+                if index == UNTAGGED && !note.tags.is_empty()
+                    || selected_tag.is_some_and(|tag| !note.tags.contains(tag))
                 {
                     continue;
                 }
-                let mark = if app.is_open(path) { "●" } else { "○" };
-                let label = if path
-                    .parent()
-                    .is_some_and(|parent| !parent.as_os_str().is_empty())
-                    && (!query.is_empty() || state.folder.as_os_str().is_empty())
-                {
-                    format!("{mark}  {name}   ·   {}", path.parent().unwrap().display())
+                let name = note.path.file_stem().unwrap_or_default().to_string_lossy();
+                if !query.is_empty() {
+                    let title = name.to_lowercase();
+                    if !query.split_whitespace().all(|term| {
+                        if let Some(tag) = term.strip_prefix('#') {
+                            !tag.is_empty() && note.tags.iter().any(|name| name.starts_with(tag))
+                        } else {
+                            title.contains(term)
+                        }
+                    }) {
+                        continue;
+                    }
+                }
+                let mark = if app.is_open(&note.path) {
+                    "●"
                 } else {
-                    format!("{mark}  {name}")
+                    "○"
                 };
-                let label = wide(label);
-                unsafe {
-                    SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+                let label = if note.tags.is_empty() {
+                    format!("{mark}  {name}")
+                } else {
+                    format!("{mark}  {name}   ·   {}", tags::label(&note.tags))
+                };
+                if list_add(list, &label) {
+                    if selected.as_ref() == Some(&note.path) {
+                        next = Some(state.visible.len());
+                    }
+                    state.visible.push(i);
                 }
-                if selected.as_ref() == Some(path) {
-                    next = Some(state.visible.len());
-                }
-                state.visible.push(index);
             }
             unsafe {
                 if let Some(index) = next {
@@ -573,36 +545,30 @@ fn populate_with_selection(hwnd: HWND, selected: Option<PathBuf>) {
                 SendMessageW(list, WM_SETREDRAW, 1, 0);
                 InvalidateRect(list, null(), 1);
             }
-        })
+        });
     });
     update_buttons(hwnd);
 }
 
-fn selection(hwnd: HWND) -> (Option<PathBuf>, PathBuf) {
-    let selected = unsafe { SendMessageW(item(hwnd, NOTES), LB_GETCURSEL, 0, 0) };
+fn selection(hwnd: HWND) -> Option<PathBuf> {
+    let selected = list_index(hwnd, NOTES);
     with_manager(hwnd, |state| {
-        (
-            state
-                .visible
-                .get(selected as usize)
-                .map(|&index| state.paths[index].clone()),
-            state.folder.clone(),
-        )
+        state
+            .visible
+            .get(selected)
+            .map(|&index| state.notes[index].path.clone())
     })
-    .unwrap_or_default()
+    .flatten()
 }
 
 fn update_buttons(hwnd: HWND) {
-    let (note, folder) = selection(hwnd);
-    let show = item(hwnd, SHOW);
+    let note = selection(hwnd);
     let open = with_app(|app| note.as_ref().is_some_and(|path| app.is_open(path))).unwrap_or(false);
-    set_text(show, if open { "Hide" } else { "Show" });
-    unsafe {
-        EnableWindow(show, i32::from(note.is_some()));
-        EnableWindow(item(hwnd, MOVE), i32::from(note.is_some()));
-        let removable = i32::from(note.is_some() || !folder.as_os_str().is_empty());
-        EnableWindow(item(hwnd, RENAME), removable);
-        EnableWindow(item(hwnd, DELETE), removable);
+    set_text(item(hwnd, SHOW), if open { "Hide" } else { "Show" });
+    for id in [SHOW, EDIT_TAGS, RENAME, DELETE] {
+        unsafe {
+            EnableWindow(item(hwnd, id), i32::from(note.is_some()));
+        }
     }
 }
 
@@ -611,134 +577,95 @@ fn execute(hwnd: HWND, command: u16) {
         settings(hwnd);
         return;
     }
-    let (note, folder) = selection(hwnd);
-    let Some(root) = with_app(|app| app.store.root.clone()) else {
-        return;
-    };
-    let subject = note
-        .as_ref()
-        .or_else(|| (!folder.as_os_str().is_empty()).then_some(&folder));
-    let apply = |operation: &mut dyn FnMut(&mut App) -> io::Result<()>| {
-        with_app(operation).unwrap_or(Ok(()))
-    };
-    let result = match command {
-        SHOW => {
-            let Some(path) = note.as_ref() else {
-                return;
-            };
-            apply(&mut |app| {
-                if app.is_open(path) {
-                    app.hide_note(path, false)
+    let mut selected = selection(hwnd);
+    let result = if command == NEW_NOTE {
+        let Some((title, _)) = form(hwnd, "New note", "Name", "", None) else {
+            return;
+        };
+        let index = list_index(hwnd, TAGS);
+        let inherited = with_manager(hwnd, |state| {
+            index
+                .checked_sub(FIRST_TAG)
+                .and_then(|i| state.tags.get(i))
+                .cloned()
+        })
+        .flatten();
+        with_app(|app| app.new_note(Some(&title), inherited.as_slice()))
+            .unwrap_or_else(|| Err(last_error()))
+            .map(|path| selected = Some(path))
+    } else {
+        let Some(path) = selected.clone() else {
+            return;
+        };
+        let apply = |operation: &mut dyn FnMut(&mut App) -> io::Result<()>| {
+            with_app(operation).unwrap_or_else(|| Err(last_error()))
+        };
+        match command {
+            SHOW => apply(&mut |app| {
+                if app.is_open(&path) {
+                    app.hide_note(&path, false)
                 } else {
-                    app.show_note(path, true)
+                    app.show_note(&path, true)
                 }
-            })
-        }
-        NEW_NOTE | NEW_FOLDER => {
-            let title = if command == NEW_NOTE {
-                "New note"
-            } else {
-                "New folder"
-            };
-            let Some((value, _)) = form(hwnd, title, "Name", "", None) else {
-                return;
-            };
-            if command == NEW_NOTE {
-                apply(&mut |app| app.new_note(&folder, Some(&value)).map(|_| ()))
-            } else {
-                storage::name(&value).and_then(|name| fs::create_dir(root.join(&folder).join(name)))
-            }
-        }
-        RENAME => {
-            let Some(path) = subject else {
-                return;
-            };
-            let is_note = note.is_some();
-            let name = if is_note {
-                path.file_stem()
-            } else {
-                path.file_name()
-            }
-            .unwrap_or_default()
-            .to_string_lossy();
-            let Some((value, _)) = form(hwnd, "Rename", "Name", &name, None) else {
-                return;
-            };
-            let value = if is_note {
-                value.strip_suffix(".md").unwrap_or(&value)
-            } else {
-                &value
-            };
-            storage::name(value).and_then(|name| {
-                let name = if is_note { format!("{name}.md") } else { name };
-                let new = path.with_file_name(name);
-                if new == *path {
-                    return Ok(());
-                }
-                apply(&mut |app| app.rename(path, &new))?;
-                if !is_note {
-                    with_manager(hwnd, |state| state.folder = new);
-                }
-                Ok(())
-            })
-        }
-        MOVE => {
-            let Some(path) = note.as_ref() else {
-                return;
-            };
-            let Some(destination) = browse(
-                hwnd,
-                &root.join(&folder),
-                "Choose a folder inside the notes root",
-            ) else {
-                return;
-            };
-            (|| {
-                let canonical_root = root.canonicalize()?;
-                let canonical_destination = destination.canonicalize()?;
-                let relative = canonical_destination
-                    .strip_prefix(&canonical_root)
-                    .map_err(|_| io::Error::other("Choose a folder inside the notes root."))?;
-                if relative
-                    .components()
-                    .any(|part| part.as_os_str().eq_ignore_ascii_case(".assets"))
-                {
-                    return Err(io::Error::other("Choose a notes folder."));
-                }
-                let new = relative.join(path.file_name().unwrap());
-                if new == *path {
-                    return Ok(());
-                }
-                apply(&mut |app| app.rename(path, &new))
-            })()
-        }
-        DELETE => {
-            let Some(path) = subject else {
-                return;
-            };
-            let question = wide(format!(
-                "Delete ‘{}’ from disk?",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            if unsafe {
-                MessageBoxW(
+            }),
+            EDIT_TAGS => {
+                let initial = with_manager(hwnd, |state| {
+                    state
+                        .notes
+                        .iter()
+                        .find(|note| note.path == path)
+                        .map(|note| tags::label(&note.tags))
+                })
+                .flatten()
+                .unwrap_or_default();
+                let Some((value, _)) = form(
                     hwnd,
-                    question.as_ptr(),
-                    w!("tackmd"),
-                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-                )
-            } != IDYES
-            {
-                return;
+                    "Edit tags",
+                    "Tags separated by spaces or commas",
+                    &initial,
+                    None,
+                ) else {
+                    return;
+                };
+                tags::parse(&value).and_then(|tags| apply(&mut |app| app.edit_tags(&path, &tags)))
             }
-            apply(&mut |app| app.delete(path))
+            RENAME => {
+                let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                let Some((name, _)) = form(hwnd, "Rename", "Name", &name, None) else {
+                    return;
+                };
+                let name = name.strip_suffix(".md").unwrap_or(&name);
+                storage::name(name).and_then(|name| {
+                    let new = PathBuf::from(format!("{name}.md"));
+                    if new != path {
+                        apply(&mut |app| app.rename(&path, &new))?;
+                        selected = Some(new);
+                    }
+                    Ok(())
+                })
+            }
+            DELETE => {
+                let question = wide(format!("Delete ‘{}’ from disk?", path.display()));
+                if unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        question.as_ptr(),
+                        w!("tackmd"),
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                    )
+                } != IDYES
+                {
+                    return;
+                }
+                apply(&mut |app| app.delete(&path))
+            }
+            _ => return,
         }
-        _ => return,
     };
     if let Err(err) = result {
         error(hwnd, err);
     } else {
-        refresh(hwnd);
+        refresh(hwnd, selected);
     }
 }
 
@@ -825,7 +752,7 @@ pub fn settings(owner: HWND) {
     let Some((value, resistant)) = form(
         owner,
         "tackmd settings",
-        "Notes folder",
+        "Note storage location",
         &root.to_string_lossy(),
         Some(resistant),
     ) else {
@@ -892,7 +819,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         if let Some(path) = browse(
                             hwnd,
                             Path::new(&text(item(hwnd, VALUE))),
-                            "Choose the notes root folder",
+                            "Choose a location for note storage",
                         ) {
                             set_text(item(hwnd, VALUE), &path.to_string_lossy());
                         }

@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     os::windows::{ffi::OsStringExt, io::AsRawHandle},
     path::{Component, Path, PathBuf},
     pin::Pin,
@@ -169,7 +169,7 @@ fn load_states(file: &Path, active: &Path) -> io::Result<BTreeMap<PathBuf, State
         let Some(path) = fields
             .next()
             .map(PathBuf::from)
-            .filter(|p| safe_relative(p))
+            .filter(|p| note_filename(p))
         else {
             continue;
         };
@@ -212,11 +212,24 @@ fn read_optional(path: &Path) -> io::Result<String> {
     }
 }
 
-pub fn safe_relative(path: &Path) -> bool {
-    !path.as_os_str().is_empty()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+pub fn note_filename(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Normal(name)) if name == path.as_os_str())
+        && is_note(path)
+}
+
+pub fn read_tags(path: &Path) -> io::Result<Vec<String>> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let start = reader.fill_buf()?;
+    let start = start.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(start);
+    if !start
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"tags:"))
+    {
+        return Ok(Vec::new());
+    }
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    Ok(crate::tags::from_text(&line))
 }
 
 pub fn name(input: &str) -> io::Result<String> {
@@ -252,9 +265,6 @@ pub fn name(input: &str) -> io::Result<String> {
             )
         })
     });
-    if clean.eq_ignore_ascii_case(".assets") {
-        return Ok("_.assets".to_owned());
-    }
     Ok(if reserved {
         format!("_{clean}")
     } else {
@@ -302,29 +312,21 @@ pub fn is_note(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
-pub fn scan(
-    root: &Path,
-    folder: &Path,
-    folders: &mut Vec<PathBuf>,
-    notes: &mut Vec<PathBuf>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(root.join(folder))? {
+pub fn note_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    use std::os::windows::fs::MetadataExt;
+    let mut notes = Vec::new();
+    for entry in fs::read_dir(root)? {
         let entry = entry?;
-        use std::os::windows::fs::MetadataExt;
-        let kind = entry.file_type()?;
-        if entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            continue;
-        }
-        let name = entry.file_name();
-        let relative = folder.join(&name);
-        if kind.is_dir() && !name.eq_ignore_ascii_case(".assets") {
-            folders.push(relative.clone());
-            scan(root, &relative, folders, notes)?;
-        } else if kind.is_file() && is_note(&relative) {
-            notes.push(relative);
+        let name = PathBuf::from(entry.file_name());
+        if note_filename(&name)
+            && entry.file_type()?.is_file()
+            && entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        {
+            notes.push(name);
         }
     }
-    Ok(())
+    notes.sort_unstable();
+    Ok(notes)
 }
 
 #[repr(align(4))]

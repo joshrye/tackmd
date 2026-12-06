@@ -5,6 +5,7 @@ mod editor;
 mod images;
 mod manager;
 mod storage;
+mod tags;
 mod win;
 
 fn main() {
