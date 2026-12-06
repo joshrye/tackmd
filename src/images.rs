@@ -682,7 +682,7 @@ pub fn paste(hwnd: HWND, note: &Path) -> io::Result<Option<String>> {
                 let _ = fs::remove_file(&target);
                 return Err(error);
             }
-            Ok(Some(markup(&target, "Pasted image")))
+            Ok(Some(pasted_markup(&target)))
         });
         GlobalUnlock(memory);
         result
@@ -709,6 +709,10 @@ fn asset(note: &Path, extension: &str) -> io::Result<PathBuf> {
         }
     }
     unreachable!()
+}
+
+fn pasted_markup(path: &Path) -> String {
+    markup(path, "")
 }
 
 fn markup(path: &Path, label: &str) -> String {
@@ -798,4 +802,17 @@ pub fn is_image(path: &Path) -> bool {
                 .iter()
                 .any(|known| ext.eq_ignore_ascii_case(known))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_image_markup_has_empty_alt_text() {
+        assert_eq!(
+            pasted_markup(Path::new(".assets/image-123-0.png")),
+            "![](.assets/image-123-0.png)"
+        );
+    }
 }

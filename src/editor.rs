@@ -1383,4 +1383,69 @@ mod tests {
         assert_eq!(crate::storage::state_from_text(&saved).unwrap(), state);
         assert!(saved.ends_with("---\n---\nfoo\n---\nBody"));
     }
+
+    #[test]
+    fn hitting_rendered_image_targets_alt_text_box_and_raw_mode_clears_image_action() {
+        let mut ed = Editor::new("![](.assets/pic.png)\n![cat](.assets/cat.png)\ntail".to_owned());
+        ed.select(ed.text.len(), false);
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        assert!(!dc.is_null());
+        let mut fonts = Fonts::default();
+        let mut images = Images::default();
+        let mut layout = Layout::default();
+
+        layout.build(
+            dc,
+            &ed,
+            &mut fonts,
+            &mut images,
+            LayoutParams {
+                dpi: 96,
+                width: 300,
+                focused: true,
+                file: Path::new("note.md"),
+            },
+        );
+        let first_rect = layout.runs[0].rect;
+        let hit = layout.hit(
+            dc,
+            &ed,
+            &mut fonts,
+            96,
+            (first_rect.left + first_rect.right) / 2,
+            (first_rect.top + first_rect.bottom) / 2,
+        );
+        assert_eq!(hit.0, 2);
+        assert!(matches!(hit.1, Action::Image(ref r) if &ed.text[r.clone()] == ".assets/pic.png"));
+
+        ed.select(hit.0, false);
+        assert!(ed.insert("dog"));
+        assert!(ed.text.starts_with("![dog](.assets/pic.png)\n"));
+
+        layout.build(
+            dc,
+            &ed,
+            &mut fonts,
+            &mut images,
+            LayoutParams {
+                dpi: 96,
+                width: 300,
+                focused: true,
+                file: Path::new("note.md"),
+            },
+        );
+        let raw_hit = layout.hit(
+            dc,
+            &ed,
+            &mut fonts,
+            96,
+            (first_rect.left + first_rect.right) / 2,
+            layout.rows[0].y + 4,
+        );
+        assert!(matches!(raw_hit.1, Action::None));
+
+        unsafe {
+            DeleteDC(dc);
+        }
+    }
 }

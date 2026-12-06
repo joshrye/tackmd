@@ -172,6 +172,7 @@ struct Note {
     dirty: bool,
     state_dirty: bool,
     disk_stamp: Option<(std::time::SystemTime, u64)>,
+    image_click: Option<PathBuf>,
 }
 
 impl Note {
@@ -281,6 +282,7 @@ impl Note {
         if let Ok(text) = fs::read_to_string(&self.path) {
             if text != self.editor.disk_text() {
                 self.editor.load(text);
+                self.image_click = None;
                 unsafe {
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -691,6 +693,7 @@ impl App {
             dirty: false,
             state_dirty,
             disk_stamp,
+            image_click: None,
         };
         let note = Box::into_raw(Box::new(RefCell::new(note)));
         let hwnd = unsafe {
@@ -1867,6 +1870,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         CreateCaret(hwnd, null_mut(), scale(1, note.dpi), scale(17, note.dpi));
                         ShowCaret(hwnd);
                     } else {
+                        note.image_click = None;
                         DestroyCaret();
                         note.editor.high_surrogate = 0;
                     }
@@ -1879,6 +1883,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut handled = false;
             let mut command = 0;
             with_note(hwnd, |note| {
+                note.image_click = None;
                 let ctrl = down(VK_CONTROL);
                 let shift = down(VK_SHIFT);
                 let ed = &mut note.editor;
@@ -1969,6 +1974,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_CHAR => {
             with_note(hwnd, |note| {
+                note.image_click = None;
                 let value = wp as u16;
                 if (0xd800..=0xdbff).contains(&value) {
                     note.editor.high_surrogate = value;
@@ -2020,6 +2026,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_MOUSEWHEEL => {
             with_note(hwnd, |note| {
+                note.image_click = None;
                 scroll(
                     hwnd,
                     note,
@@ -2029,6 +2036,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 0;
         }
         WM_CONTEXTMENU | CONTEXT => {
+            with_note(hwnd, |note| note.image_click = None);
             let (mut x, mut y) = point(lp);
             if (x, y) == (-1, -1) {
                 let rect = window_rect(hwnd);
@@ -2069,6 +2077,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 DragFinish(drop);
             }
             let outcome = with_note(hwnd, |note| {
+                note.image_click = None;
                 let markup = images::import(&note.path, &paths)?;
                 insert_images(hwnd, note, &markup);
                 Ok(())
@@ -2501,11 +2510,32 @@ fn editor_hit(hwnd: HWND, note: &Note, x: i32, y: i32, formatted: bool) -> Optio
 }
 
 fn click(hwnd: HWND, lp: LPARAM, double: bool) {
+    if let Some(target) = click_action(hwnd, lp, double) {
+        let handle = unsafe {
+            ShellExecuteW(
+                hwnd,
+                w!("open"),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if handle as usize <= 32 {
+            error(hwnd, "Windows could not open the target.");
+        }
+    }
+}
+
+fn click_action(hwnd: HWND, lp: LPARAM, double: bool) -> Option<Vec<u16>> {
     let (x, y) = point(lp);
     let mut follow = None;
     let mut focus = false;
+    let mut refresh_after_focus = false;
+    let mut image_hit = None;
     let mut open_appearance = None;
     with_note(hwnd, |note| {
+        let pending_image = note.image_click.take();
         if y < note.title_height() {
             let right = client_rect(hwnd).right;
             if unsafe { PtInRect(&note.new_note_button(), POINT { x, y }) } != 0 {
@@ -2554,6 +2584,10 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
             }
             return;
         }
+        if double && let Some(path) = pending_image {
+            follow = path.is_file().then(|| wide(path));
+            return;
+        }
         let ctrl = down(VK_CONTROL);
         let Some((position, action)) = editor_hit(hwnd, note, x, y, false) else {
             return;
@@ -2574,9 +2608,14 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
                 return;
             }
             Action::Image(range) => {
-                follow = images::image_path(&note.path, &note.editor.text[range])
-                    .filter(|path| path.is_file())
-                    .map(wide);
+                image_hit = images::image_path(&note.path, &note.editor.text[range]);
+                note.editor.select(position, false);
+                focus = true;
+                if note.focused {
+                    refresh_editor(hwnd, note, false, true);
+                } else {
+                    refresh_after_focus = true;
+                }
                 return;
             }
             Action::Link(range) if ctrl || !note.focused => {
@@ -2614,7 +2653,7 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
         if !appearance::was_recently_closed(hwnd) {
             appearance::open(hwnd, dpi, anchor, color, opacity);
         }
-        return;
+        return None;
     }
     if focus {
         unsafe {
@@ -2623,22 +2662,18 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
                 SetCapture(hwnd);
             }
         }
-    }
-    if let Some(target) = follow {
-        let handle = unsafe {
-            ShellExecuteW(
-                hwnd,
-                w!("open"),
-                target.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if handle as usize <= 32 {
-            error(hwnd, "Windows could not open the target.");
+        if image_hit.is_some() || refresh_after_focus {
+            with_note(hwnd, |note| {
+                if image_hit.is_some() {
+                    note.image_click = image_hit;
+                }
+                if refresh_after_focus {
+                    refresh_editor(hwnd, note, false, true);
+                }
+            });
         }
     }
+    follow
 }
 
 fn packed(x: i32, y: i32) -> LPARAM {
@@ -3078,6 +3113,118 @@ mod tests {
             t_closed
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_click_image_focuses_alt_text_and_double_click_opens_viewer() {
+        let dir = std::env::temp_dir().join(format!("tackmd-img-click-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join(".assets");
+        fs::create_dir_all(&assets).unwrap();
+        let img_path = assets.join("pic.png");
+        fs::write(&img_path, b"not-a-png-just-a-file").unwrap();
+        let note_path = dir.join("Note.md");
+        fs::write(&note_path, "![](.assets/pic.png)\nsecond line").unwrap();
+
+        let _ = registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS);
+        let mut app = App {
+            controller: null_mut(),
+            store: Store::temporary(dir.clone()),
+            manager: null_mut(),
+            notes: BTreeMap::new(),
+            watcher: None,
+            taskbar_created: 0,
+            state_dirty: false,
+            benchmark: None,
+            exit_pending: false,
+            foreground_hook: null_mut(),
+            desktop_focused: false,
+        };
+        let rel = Path::new("Note.md");
+        app.show_note(rel, false).unwrap();
+        let hwnd = *app.notes.get(rel).unwrap();
+
+        // Put cursor on line 1 and simulate focused note so the image renders as a thumbnail.
+        let hit_pt = with_note(hwnd, |note| {
+            note.focused = true;
+            note.editor.select(note.editor.text.len(), false);
+            with_layout(hwnd, note, |gdi, dc, ed| {
+                for y in 0..200 {
+                    for x in 0..200 {
+                        if let (_, Action::Image(_)) =
+                            gdi.layout.hit(dc, ed, &mut gdi.fonts, note.dpi, x, y)
+                        {
+                            return POINT {
+                                x,
+                                y: y + note.title_height(),
+                            };
+                        }
+                    }
+                }
+                POINT::default()
+            })
+            .unwrap()
+        })
+        .unwrap();
+        assert!(hit_pt.y > 0);
+
+        // 1. Single click places cursor inside `![|]` and does NOT open viewer or start drag.
+        let single = click_action(hwnd, packed(hit_pt.x, hit_pt.y), false);
+        assert!(single.is_none());
+        with_note(hwnd, |note| {
+            assert_eq!(note.editor.cursor, 2);
+            assert_eq!(note.editor.anchor, 2);
+            assert!(!note.editor.dragging);
+            assert!(note.image_click.is_some());
+        })
+        .unwrap();
+
+        // 2. Typing clears pending double-click, and single-click edit inserts alt text.
+        unsafe {
+            SendMessageW(hwnd, WM_CHAR, 'a' as usize, 0);
+        }
+        with_note(hwnd, |note| {
+            assert_eq!(note.editor.text, "![a](.assets/pic.png)\nsecond line");
+            assert!(note.image_click.is_none());
+        })
+        .unwrap();
+
+        // 3. Double-clicking inside raw mode selects word instead of opening viewer.
+        let raw_pt = with_note(hwnd, |note| {
+            with_layout(hwnd, note, |gdi, dc, ed| {
+                let (cx, cy, _) = gdi.layout.caret(dc, ed, &mut gdi.fonts, note.dpi);
+                POINT {
+                    x: cx,
+                    y: cy + note.title_height() + 2,
+                }
+            })
+            .unwrap()
+        })
+        .unwrap();
+        assert!(click_action(hwnd, packed(raw_pt.x, raw_pt.y), false).is_none());
+        assert!(click_action(hwnd, packed(raw_pt.x, raw_pt.y), true).is_none());
+        with_note(hwnd, |note| {
+            assert_eq!(note.editor.selection(), 0..22);
+            // Move back to line 1 so thumbnail renders again.
+            note.editor.select(note.editor.text.len(), false);
+        })
+        .unwrap();
+
+        // 4. Double click (WM_LBUTTONDOWN followed by WM_LBUTTONDBLCLK at same coords) opens viewer!
+        assert!(click_action(hwnd, packed(hit_pt.x, hit_pt.y), false).is_none());
+        let dbl = click_action(hwnd, packed(hit_pt.x, hit_pt.y), true);
+        assert_eq!(dbl, Some(wide(dir.join(".assets/pic.png"))));
+        with_note(hwnd, |note| {
+            assert_eq!(note.editor.cursor, 2);
+            assert_eq!(note.editor.anchor, 2);
+            assert!(note.image_click.is_none());
+        })
+        .unwrap();
+
+        unsafe {
+            DestroyWindow(hwnd);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
