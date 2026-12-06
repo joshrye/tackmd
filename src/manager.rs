@@ -461,6 +461,7 @@ struct NoteEntry {
     color: u32,
     open: bool,
     preview: String,
+    body_lower: String,
     modified: Option<SystemTime>,
     timestamp: String,
 }
@@ -1196,6 +1197,7 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
                 .unwrap_or(DEFAULT_CUSTOM_COLOR);
             let tags = tags::from_text(&text);
             let preview = extract_preview(&text, preview_lines);
+            let body_lower = extract_search_body(&text);
             let modified = fs::metadata(&full).ok().and_then(|m| m.modified().ok());
             let timestamp = modified
                 .map(|t| format_timestamp(t, now))
@@ -1212,6 +1214,7 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
                 color,
                 open,
                 preview,
+                body_lower,
                 modified,
                 timestamp,
             }
@@ -1273,36 +1276,38 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
     populate(hwnd);
 }
 
+fn note_matches_filter(note: &NoteEntry, active_tag: &TagFilter, query: &str) -> bool {
+    let matches_tag = match active_tag {
+        TagFilter::All => true,
+        TagFilter::Untagged => note.tags.is_empty(),
+        TagFilter::Tag(tag) => note.tags.contains(tag),
+    };
+    if !matches_tag {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    let title_lower = note.title.to_lowercase();
+    query.split_whitespace().all(|term| {
+        if let Some(tag) = term.strip_prefix('#') {
+            !tag.is_empty() && note.tags.iter().any(|t| t.starts_with(tag))
+        } else {
+            title_lower.contains(term)
+                || note.body_lower.contains(term)
+                || note.tags.iter().any(|t| t.contains(term))
+        }
+    })
+}
+
 fn populate(hwnd: HWND) {
     let query = text(item(hwnd, FILTER)).to_lowercase();
     with_manager(hwnd, |state| {
         state.visible.clear();
         for (i, note) in state.notes.iter().enumerate() {
-            let matches_tag = match &state.active_tag {
-                TagFilter::All => true,
-                TagFilter::Untagged => note.tags.is_empty(),
-                TagFilter::Tag(tag) => note.tags.contains(tag),
-            };
-            if !matches_tag {
-                continue;
+            if note_matches_filter(note, &state.active_tag, &query) {
+                state.visible.push(i);
             }
-            if !query.is_empty() {
-                let title_lower = note.title.to_lowercase();
-                let preview_lower = note.preview.to_lowercase();
-                let matches_query = query.split_whitespace().all(|term| {
-                    if let Some(tag) = term.strip_prefix('#') {
-                        !tag.is_empty() && note.tags.iter().any(|t| t.starts_with(tag))
-                    } else {
-                        title_lower.contains(term)
-                            || preview_lower.contains(term)
-                            || note.tags.iter().any(|t| t.contains(term))
-                    }
-                });
-                if !matches_query {
-                    continue;
-                }
-            }
-            state.visible.push(i);
         }
 
         sort_visible(state);
@@ -3822,8 +3827,16 @@ fn draw_resize_dots(pixels: &mut [u32], width: i32, height: i32, grip: RECT, dpi
     }
 }
 
+fn extract_search_body(text: &str) -> String {
+    let start = tags::body_start(text);
+    text.get(start..).unwrap_or("").to_lowercase()
+}
+
 pub fn extract_preview(text: &str, preview_lines: u8) -> String {
-    let max_chars = (usize::from(preview_lines) * 200).max(180);
+    if preview_lines == 0 {
+        return String::new();
+    }
+    let max_chars = usize::from(preview_lines) * 200;
     extract_preview_with_limit(text, max_chars)
 }
 
@@ -5788,6 +5801,7 @@ mod tests {
                 color: rgb(252, 217, 102),
                 open: true,
                 preview: "Quick reminder to check the build specs and upload the latest build to staging.".to_owned(),
+                body_lower: String::new(),
                 modified: None,
                 timestamp: "2m ago".to_owned(),
             },
@@ -5798,6 +5812,7 @@ mod tests {
                 color: rgb(146, 206, 250),
                 open: false,
                 preview: "Refining the backend parser logic. Need to test with edge cases.".to_owned(),
+                body_lower: String::new(),
                 modified: None,
                 timestamp: "1h ago".to_owned(),
             },
@@ -5808,6 +5823,7 @@ mod tests {
                 color: rgb(252, 134, 132),
                 open: false,
                 preview: "Review feedback from the dev lead and prepare the sprint demo.".to_owned(),
+                body_lower: String::new(),
                 modified: None,
                 timestamp: "Oct 12".to_owned(),
             },
@@ -5818,6 +5834,7 @@ mod tests {
                 color: rgb(164, 240, 146),
                 open: false,
                 preview: "Milk, Bread, Eggs, Coffee, Fruit, Olive Oil".to_owned(),
+                body_lower: String::new(),
                 modified: None,
                 timestamp: "Oct 11".to_owned(),
             },
@@ -5828,6 +5845,7 @@ mod tests {
                 color: rgb(252, 196, 128),
                 open: false,
                 preview: "UI grid layouts, tag colors, GDI rendering optimizations and smooth scrolling".to_owned(),
+                body_lower: String::new(),
                 modified: None,
                 timestamp: "Oct 10".to_owned(),
             },
@@ -6074,6 +6092,7 @@ mod tests {
                 color: DEFAULT_CUSTOM_COLOR,
                 open: true,
                 preview: String::new(),
+                body_lower: String::new(),
                 modified: Some(t1),
                 timestamp: String::new(),
             },
@@ -6084,6 +6103,7 @@ mod tests {
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
                 preview: String::new(),
+                body_lower: String::new(),
                 modified: Some(t3),
                 timestamp: String::new(),
             },
@@ -6094,6 +6114,7 @@ mod tests {
                 color: DEFAULT_CUSTOM_COLOR,
                 open: true,
                 preview: String::new(),
+                body_lower: String::new(),
                 modified: Some(t2),
                 timestamp: String::new(),
             },
@@ -6104,6 +6125,7 @@ mod tests {
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
                 preview: String::new(),
+                body_lower: String::new(),
                 modified: Some(t2),
                 timestamp: String::new(),
             },
@@ -6252,11 +6274,38 @@ mod tests {
             .map(|i| format!("word{i:03}"))
             .collect::<Vec<_>>()
             .join(" ");
+        assert!(extract_preview(&long_body, 0).is_empty());
         let small = extract_preview(&long_body, 1);
         let large = extract_preview(&long_body, 10);
         assert!(small.chars().count() <= 210);
         assert!(large.chars().count() >= 2000);
         assert!(large.chars().count() > small.chars().count());
+    }
+
+    #[test]
+    fn search_matches_whole_body_independent_of_preview() {
+        let mut raw = String::from("---\nx: 1\ny: 2\nopacity: 90\ntags: #work\n---\n\n");
+        for i in 0..400 {
+            raw.push_str(&format!("filler{i:03} "));
+        }
+        raw.push_str("\nNeedleDeepInBody");
+
+        let note = NoteEntry {
+            path: PathBuf::from("Deep.md"),
+            title: "Deep".to_owned(),
+            tags: vec!["work".to_owned()],
+            color: DEFAULT_CUSTOM_COLOR,
+            open: false,
+            preview: extract_preview(&raw, 0),
+            body_lower: extract_search_body(&raw),
+            modified: None,
+            timestamp: String::new(),
+        };
+        assert!(note.preview.is_empty());
+        assert!(note_matches_filter(&note, &TagFilter::All, "needledeepinbody"));
+        assert!(note_matches_filter(&note, &TagFilter::All, "filler399 needledeepinbody"));
+        assert!(note_matches_filter(&note, &TagFilter::All, "#wo needledeepinbody"));
+        assert!(!note_matches_filter(&note, &TagFilter::All, "opacity"));
     }
 
     #[test]
@@ -6284,6 +6333,7 @@ mod tests {
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
                 preview: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two.".to_owned(),
+                body_lower: String::new(),
                 modified: None,
                 timestamp: "Just now".to_owned(),
             },
@@ -6294,6 +6344,7 @@ mod tests {
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
                 preview: "Short line".to_owned(),
+                body_lower: String::new(),
                 modified: None,
                 timestamp: "1m ago".to_owned(),
             },
@@ -6304,6 +6355,7 @@ mod tests {
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
                 preview: String::new(),
+                body_lower: String::new(),
                 modified: None,
                 timestamp: "2m ago".to_owned(),
             },
