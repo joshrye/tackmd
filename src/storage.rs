@@ -87,11 +87,10 @@ impl Store {
         };
         fs::create_dir_all(&root)?;
         let resistant = config.lines().any(|line| line == "normal_resistant=1");
-        let legacy = load_legacy_states(&dir.join("state.ini"), &root)?;
         let mut this = Self {
             root,
             dir,
-            states: legacy,
+            states: BTreeMap::new(),
             resistant,
         };
         for path in note_files(&this.root)? {
@@ -100,10 +99,6 @@ impl Store {
                     this.states.insert(path, state);
                 }
             }
-        }
-        if this.dir.join("state.ini").is_file() {
-            this.save_states()?;
-            let _ = fs::remove_file(this.dir.join("state.ini"));
         }
         Ok(this)
     }
@@ -145,95 +140,6 @@ impl Store {
             self.states = states;
         }
         Ok(())
-    }
-}
-
-fn load_legacy_states(file: &Path, active: &Path) -> io::Result<BTreeMap<PathBuf, State>> {
-    let mut states = BTreeMap::new();
-    let data = read_optional(file)?;
-    let mut active_root = false;
-    for line in data.lines() {
-        if let Some(root) = line.strip_prefix("[root]") {
-            active_root = Path::new(root) == active;
-            continue;
-        }
-        if !active_root {
-            continue;
-        }
-        let mut fields = line.split('\t');
-        let Some(path) = fields
-            .next()
-            .map(PathBuf::from)
-            .filter(|p| note_filename(p))
-        else {
-            continue;
-        };
-        let values = fields.collect::<Vec<_>>();
-        if values.len() < 7 {
-            continue;
-        }
-        let Ok(x) = values[0].parse::<i32>() else {
-            continue;
-        };
-        let Ok(y) = values[1].parse::<i32>() else {
-            continue;
-        };
-        let Ok(w) = values[2].parse::<i32>() else {
-            continue;
-        };
-        let Ok(h) = values[3].parse::<i32>() else {
-            continue;
-        };
-        let Ok(mode) = values[4].parse::<i32>() else {
-            continue;
-        };
-        let Ok(visible) = values[5].parse::<i32>() else {
-            continue;
-        };
-        let Ok(theme) = values[6].parse::<i32>() else {
-            continue;
-        };
-        let opacity = values.get(7).and_then(|v| v.parse().ok()).unwrap_or(100);
-        let legacy_color = values
-            .get(8)
-            .and_then(|v| v.parse::<i32>().ok())
-            .filter(|v| *v >= 0)
-            .map(|v| v as u32)
-            .unwrap_or(DEFAULT_CUSTOM_COLOR);
-        states.insert(
-            path,
-            State {
-                x,
-                y,
-                w: w.clamp(120, 8192),
-                h: h.clamp(90, 8192),
-                mode: match mode {
-                    0 => Mode::Desktop,
-                    2 => Mode::Top,
-                    _ => Mode::Normal,
-                },
-                visible: visible != 0,
-                color: if theme == 7 {
-                    legacy_color
-                } else {
-                    legacy_theme_color(theme)
-                },
-                opacity: opacity.clamp(MIN_OPACITY, 100),
-            },
-        );
-    }
-    Ok(states)
-}
-
-fn legacy_theme_color(theme: i32) -> u32 {
-    match theme {
-        1 => crate::win::rgb(247, 247, 246),
-        2 => crate::win::rgb(37, 39, 44),
-        3 => crate::win::rgb(253, 230, 237),
-        4 => crate::win::rgb(229, 245, 224),
-        5 => crate::win::rgb(229, 239, 253),
-        6 => crate::win::rgb(238, 229, 252),
-        _ => crate::win::rgb(255, 246, 194),
     }
 }
 
@@ -624,7 +530,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frontmatter_state_roundtrip_and_legacy_color_conversion() {
+    fn frontmatter_state_roundtrip() {
         let text = "---\nx: 10\ny: 20\nwidth: 300\nheight: 240\nmode: desktop\nvisible: true\nopacity: 65\ncolor: #123456\ntags: #work\n---\nBody\n";
         let state = state_from_text(text).unwrap();
         assert_eq!(state.x, 10);
