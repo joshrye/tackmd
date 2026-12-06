@@ -1345,8 +1345,9 @@ impl App {
     fn sync_desktop(&mut self) {
         let foreground = unsafe { GetForegroundWindow() };
         let host = desktop_host();
+        let foreground_owner = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
         let on_note = self.notes.values().any(|&hwnd| {
-            hwnd == foreground && with_note(hwnd, |note| note.protected()) == Some(true)
+            hwnd == foreground_owner && with_note(hwnd, |note| note.protected()) == Some(true)
         });
         self.desktop_focused = !foreground.is_null()
             && (foreground == host

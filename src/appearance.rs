@@ -435,8 +435,9 @@ unsafe extern "system" fn popup_proc(
                 .flatten();
                 if let Some(note) = note {
                     record_closed(note);
+                    // Let Windows finish activating the clicked window before closing.
                     unsafe {
-                        DestroyWindow(hwnd);
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
                 }
                 return 0;
