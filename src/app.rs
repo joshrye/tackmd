@@ -1,6 +1,7 @@
 use crate::{
     appearance,
     editor::{self, *},
+    icons::Icons,
     images::{self, Images},
     manager,
     storage::{self, MIN_OPACITY, Mode, State, Store, Watcher},
@@ -72,6 +73,7 @@ struct Gdi {
     fonts: Fonts,
     brushes: Brushes,
     images: Images,
+    icons: Icons,
     layout: Layout,
     scratch: Scratch,
 }
@@ -2007,6 +2009,7 @@ fn paint(hwnd: HWND, note: &mut Note) {
             fonts,
             brushes,
             images,
+            icons,
             layout,
             scratch,
         } = &mut *gdi;
@@ -2025,17 +2028,16 @@ fn paint(hwnd: HWND, note: &mut Note) {
             };
             brushes.fill(dc, title_rect, palette.title);
             let new_note = note.new_note_button();
-            let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-            draw_text(
+            icons.draw(
                 dc,
-                fonts.get(note.dpi, 0, 0),
-                "+",
+                '\u{E710}',
                 RECT {
                     top: title_rect.top,
                     ..new_note
                 },
+                14,
+                note.dpi,
                 palette.text,
-                flags | DT_CENTER,
             );
             let label_rect = RECT {
                 left: new_note.right + scale(5, note.dpi),
@@ -2048,69 +2050,30 @@ fn paint(hwnd: HWND, note: &mut Note) {
                 &note.title,
                 label_rect,
                 palette.text,
-                flags,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
-            let color_left = rect.right - scale(93, note.dpi);
-            let cy = (title_rect.top + title_rect.bottom) / 2;
-            let dot_cx = color_left + scale(10, note.dpi);
-            let dot_r = scale(5, note.dpi);
-            unsafe {
-                SelectObject(dc, GetStockObject(DC_PEN));
-                SetDCPenColor(dc, palette.muted);
-                SelectObject(dc, brushes.brush(palette.paper));
-                Ellipse(dc, dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r);
-                let arrow_x = color_left + scale(18, note.dpi);
-                let arrow_w = scale(6, note.dpi);
-                let arrow_h = scale(3, note.dpi);
-                let arrow_top = cy - arrow_h / 2;
-                let points = [
-                    POINT {
-                        x: arrow_x,
-                        y: arrow_top,
-                    },
-                    POINT {
-                        x: arrow_x + arrow_w,
-                        y: arrow_top,
-                    },
-                    POINT {
-                        x: arrow_x + arrow_w / 2,
-                        y: arrow_top + arrow_h,
-                    },
-                ];
-                SetDCPenColor(dc, palette.text);
-                SelectObject(dc, brushes.brush(palette.text));
-                Polygon(dc, points.as_ptr(), points.len() as i32);
-            }
+            let color_rect = RECT {
+                left: rect.right - scale(93, note.dpi),
+                right: rect.right - scale(64, note.dpi),
+                ..title_rect
+            };
+            icons.draw(dc, '\u{E790}', color_rect, 13, note.dpi, palette.text);
             let pin = match note.state.mode {
-                Mode::Desktop => "↓",
-                Mode::Normal => "◇",
-                Mode::Top => "↑",
+                Mode::Desktop => '\u{E896}',
+                Mode::Normal => '\u{E737}',
+                Mode::Top => '\u{E898}',
             };
             let pin_rect = RECT {
                 left: rect.right - scale(64, note.dpi),
                 right: rect.right - scale(35, note.dpi),
                 ..title_rect
             };
-            draw_text(
-                dc,
-                fonts.get(note.dpi, 0, 0),
-                pin,
-                pin_rect,
-                palette.text,
-                flags | DT_CENTER,
-            );
+            icons.draw(dc, pin, pin_rect, 13, note.dpi, palette.text);
             let close = RECT {
                 left: rect.right - scale(35, note.dpi),
                 ..title_rect
             };
-            draw_text(
-                dc,
-                fonts.get(note.dpi, 0, 0),
-                "×",
-                close,
-                palette.text,
-                flags | DT_CENTER,
-            );
+            icons.draw(dc, '\u{E8BB}', close, 12, note.dpi, palette.text);
         }
         if clip.bottom > top {
             unsafe {

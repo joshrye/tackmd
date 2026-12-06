@@ -3,6 +3,7 @@
 mod app;
 mod appearance;
 mod editor;
+mod icons;
 mod images;
 mod manager;
 mod storage;
