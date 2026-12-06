@@ -694,6 +694,7 @@ impl App {
             }
         }
         self.mark_state();
+        manager::refresh_soon(self.manager);
         Ok(())
     }
 
@@ -759,6 +760,7 @@ impl App {
         }
         self.store.save_states()?;
         self.state_dirty = false;
+        manager::refresh_soon(self.manager);
         Ok(())
     }
 
@@ -1021,6 +1023,74 @@ impl App {
         }
         self.store.states.remove(path);
         self.mark_state();
+        Ok(())
+    }
+
+    pub fn live_note_snapshot(&self, path: &Path) -> Option<(u32, Mode, String)> {
+        let &hwnd = self.notes.get(path)?;
+        with_note(hwnd, |note| {
+            (
+                note.state.color,
+                note.state.mode,
+                note.editor.disk_text().into_owned(),
+            )
+        })
+    }
+
+    pub fn set_note_color(&mut self, path: &Path, color: u32) -> io::Result<()> {
+        let color = color & 0x00ff_ffff;
+        if let Some(&hwnd) = self.notes.get(path) {
+            with_note(hwnd, |note| {
+                note.state.color = color;
+                note.dirty = true;
+                let _ = note.save(hwnd);
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            });
+            if let Some(state) = with_note(hwnd, |note| note.state) {
+                self.store.states.insert(path.to_owned(), state);
+                self.store.save_state(path, state)?;
+            }
+            self.mark_state();
+            return Ok(());
+        }
+        let full = self.store.root.join(path);
+        let text = fs::read_to_string(&full)?;
+        let mut state = storage::state_from_text(&text).unwrap_or_default();
+        state.color = color;
+        storage::atomic_write(&full, storage::update_frontmatter(&text, state).as_bytes())
+    }
+
+    pub fn rename_or_remove_tag(&mut self, old_tag: &str, new_tag: Option<&str>) -> io::Result<()> {
+        let paths = storage::note_files(&self.store.root)?;
+        for path in paths {
+            let mut tags = if let Some((_, _, text)) = self.live_note_snapshot(&path) {
+                tags::from_text(&text)
+            } else {
+                storage::read_tags(&self.store.root.join(&path)).unwrap_or_default()
+            };
+            let Some(pos) = tags.iter().position(|tag| tag == old_tag) else {
+                continue;
+            };
+            tags.remove(pos);
+            if let Some(new_tag) = new_tag {
+                if !tags.iter().any(|tag| tag == new_tag) {
+                    tags.insert(pos, new_tag.to_owned());
+                }
+            }
+            self.edit_tags(&path, &tags)?;
+        }
+        let mut saved = self.store.saved_tags.clone();
+        if let Some(pos) = saved.iter().position(|tag| tag == old_tag) {
+            saved.remove(pos);
+            if let Some(new_tag) = new_tag {
+                if !saved.iter().any(|tag| tag == new_tag) {
+                    saved.insert(pos, new_tag.to_owned());
+                }
+            }
+        }
+        self.store.save_tags(saved)?;
         Ok(())
     }
 }
@@ -1522,7 +1592,7 @@ fn apply_opacity(hwnd: HWND, opacity: u8, keep_layered: bool) {
     }
 }
 
-fn theme_color(theme: u8) -> u32 {
+pub fn theme_color(theme: u8) -> u32 {
     match theme {
         1 => rgb(247, 247, 246),
         2 => rgb(37, 39, 44),

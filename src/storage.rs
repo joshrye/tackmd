@@ -59,6 +59,7 @@ pub struct Store {
     pub root: PathBuf,
     dir: PathBuf,
     pub states: BTreeMap<PathBuf, State>,
+    pub saved_tags: Vec<String>,
     pub resistant: bool,
     pub normal_taskbar: bool,
 }
@@ -77,7 +78,7 @@ fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     }
 }
 
-fn parse_config(config: &str) -> (Option<PathBuf>, bool, bool) {
+fn parse_config(config: &str) -> (Option<PathBuf>, bool, bool, Vec<String>) {
     let root = config
         .lines()
         .find_map(|line| line.strip_prefix("root="))
@@ -85,7 +86,33 @@ fn parse_config(config: &str) -> (Option<PathBuf>, bool, bool) {
         .map(PathBuf::from);
     let normal_taskbar = !config.lines().any(|line| line == "normal_taskbar=0");
     let resistant = !normal_taskbar || config.lines().any(|line| line == "normal_resistant=1");
-    (root, resistant, normal_taskbar)
+    let saved_tags = config
+        .lines()
+        .find_map(|line| line.strip_prefix("tags="))
+        .and_then(|value| crate::tags::parse(value).ok())
+        .unwrap_or_default();
+    (root, resistant, normal_taskbar, saved_tags)
+}
+
+fn write_config(
+    dir: &Path,
+    root: &Path,
+    resistant: bool,
+    normal_taskbar: bool,
+    saved_tags: &[String],
+) -> io::Result<()> {
+    let mut content = format!(
+        "root={}\nnormal_resistant={}\nnormal_taskbar={}\n",
+        root.display(),
+        u8::from(resistant),
+        u8::from(normal_taskbar),
+    );
+    if !saved_tags.is_empty() {
+        content.push_str("tags=");
+        content.push_str(&saved_tags.join(","));
+        content.push('\n');
+    }
+    atomic_write(&dir.join("config.ini"), content.as_bytes())
 }
 
 impl Store {
@@ -93,7 +120,7 @@ impl Store {
         let dir = known_folder(&FOLDERID_LocalAppData)?.join("tackmd");
         fs::create_dir_all(&dir)?;
         let config = read_optional(&dir.join("config.ini"))?;
-        let (configured_root, resistant, normal_taskbar) = parse_config(&config);
+        let (configured_root, resistant, normal_taskbar, saved_tags) = parse_config(&config);
         let root = match configured_root {
             Some(root) => root,
             None => known_folder(&FOLDERID_Documents)?.join("tackmd"),
@@ -103,6 +130,7 @@ impl Store {
             root,
             dir,
             states: BTreeMap::new(),
+            saved_tags,
             resistant,
             normal_taskbar,
         };
@@ -148,22 +176,25 @@ impl Store {
         let states = (self.root != root)
             .then(|| load_note_states(&root))
             .transpose()?;
-        atomic_write(
-            &self.dir.join("config.ini"),
-            format!(
-                "root={}\nnormal_resistant={}\nnormal_taskbar={}\n",
-                root.display(),
-                u8::from(resistant),
-                u8::from(normal_taskbar),
-            )
-            .as_bytes(),
-        )?;
+        write_config(&self.dir, &root, resistant, normal_taskbar, &self.saved_tags)?;
         self.resistant = resistant;
         self.normal_taskbar = normal_taskbar;
         if let Some(states) = states {
             self.root = root;
             self.states = states;
         }
+        Ok(())
+    }
+
+    pub fn save_tags(&mut self, saved_tags: Vec<String>) -> io::Result<()> {
+        write_config(
+            &self.dir,
+            &self.root,
+            self.resistant,
+            self.normal_taskbar,
+            &saved_tags,
+        )?;
+        self.saved_tags = saved_tags;
         Ok(())
     }
 }
@@ -545,6 +576,7 @@ impl Store {
             dir: root.clone(),
             root,
             states: BTreeMap::new(),
+            saved_tags: Vec::new(),
             resistant: false,
             normal_taskbar: true,
         }
@@ -578,11 +610,12 @@ mod tests {
 
     #[test]
     fn config_roundtrip_defaults_normal_taskbar_on() {
-        let (root, resistant, normal_taskbar) =
-            parse_config("root=C:\\Notes\nnormal_resistant=1\n");
+        let (root, resistant, normal_taskbar, saved_tags) =
+            parse_config("root=C:\\Notes\nnormal_resistant=1\ntags=work,scratchpad\n");
         assert_eq!(root, Some(PathBuf::from("C:\\Notes")));
         assert!(resistant);
         assert!(normal_taskbar);
+        assert_eq!(saved_tags, vec!["work", "scratchpad"]);
 
         let dir = std::env::temp_dir().join(format!("tackmd-cfg-{}", std::process::id()));
         let notes = dir.join("notes");
@@ -591,6 +624,7 @@ mod tests {
             root: notes.clone(),
             dir: dir.clone(),
             states: BTreeMap::new(),
+            saved_tags: vec!["scratchpad".to_owned()],
             resistant: false,
             normal_taskbar: true,
         };
@@ -598,12 +632,17 @@ mod tests {
         let saved = fs::read_to_string(dir.join("config.ini")).unwrap();
         assert_eq!(
             parse_config(&saved),
-            (Some(notes), true, false),
+            (
+                Some(notes),
+                true,
+                false,
+                vec!["scratchpad".to_owned()]
+            ),
             "unexpected config.ini contents: {saved}"
         );
         assert_eq!(
             parse_config("root=C:\\Notes\nnormal_taskbar=0\n"),
-            (Some(PathBuf::from("C:\\Notes")), true, false)
+            (Some(PathBuf::from("C:\\Notes")), true, false, Vec::new())
         );
         let _ = fs::remove_dir_all(&dir);
     }
