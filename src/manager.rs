@@ -3210,7 +3210,6 @@ fn render_manager(
             for card in &l.cards {
                 let note = &state.notes[state.visible[card.visible_idx]];
                 let palette = Palette::custom(note.color);
-                let dark_card = is_dark(palette.paper);
                 let pad_x = s(14);
 
                 // Card Title
@@ -3229,21 +3228,20 @@ fn render_manager(
                 );
 
                 // Card Pushpin (pinned/unpinned state)
-                let (pin_glyph, pin_color) = if note.pinned {
-                    (
-                        '\u{E840}',
-                        if dark_card {
-                            rgb(252, 206, 78)
-                        } else {
-                            rgb(198, 120, 10)
-                        },
-                    )
+                if note.pinned {
+                    state.icons.draw_composite(
+                        dc,
+                        ('\u{E840}', '\u{E842}'),
+                        card.pin_rect,
+                        14,
+                        dpi,
+                        palette.text,
+                    );
                 } else {
-                    ('\u{E718}', palette.muted)
-                };
-                state
-                    .icons
-                    .draw(dc, pin_glyph, card.pin_rect, 14, dpi, pin_color);
+                    state
+                        .icons
+                        .draw(dc, '\u{E718}', card.pin_rect, 14, dpi, palette.muted);
+                }
 
                 // Card Tag pills + Timestamp
                 let pill_y = card.rect.top + s(38);
@@ -6689,5 +6687,83 @@ mod tests {
             DestroyWindow(hwnd);
             UnregisterClassW(class, hinstance);
         }
+    }
+
+    #[test]
+    fn pinned_card_renders_filled_monochrome_pin() {
+        let card_color = rgb(252, 217, 102);
+        let palette = Palette::custom(card_color);
+        let mut state = Manager {
+            notes: vec![
+                NoteEntry {
+                    path: PathBuf::from("Pinned.md"),
+                    title: "Pinned".to_owned(),
+                    tags: Vec::new(),
+                    color: card_color,
+                    open: false,
+                    pinned: true,
+                    preview: String::new(),
+                    body_lower: String::new(),
+                    modified: None,
+                    timestamp: "1m ago".to_owned(),
+                },
+                NoteEntry {
+                    path: PathBuf::from("Unpinned.md"),
+                    title: "Unpinned".to_owned(),
+                    tags: Vec::new(),
+                    color: card_color,
+                    open: false,
+                    pinned: false,
+                    preview: String::new(),
+                    body_lower: String::new(),
+                    modified: None,
+                    timestamp: "1m ago".to_owned(),
+                },
+            ],
+            visible: vec![0, 1],
+            ..Default::default()
+        };
+
+        let (w, h, dpi) = (860, 600, 96);
+        recompute_layout_for(&mut state, w, h, dpi);
+        let screen = unsafe { GetDC(null_mut()) };
+        render_manager(&mut state, screen, w, h, dpi, false, false);
+        unsafe {
+            ReleaseDC(null_mut(), screen);
+        }
+
+        let pinned_rect = state.layout.cards[0].pin_rect;
+        let unpinned_rect = state.layout.cards[1].pin_rect;
+        let paper_rgb = to_dib_pixel(palette.paper) & 0x00ff_ffff;
+        let text_rgb = to_dib_pixel(palette.text) & 0x00ff_ffff;
+        let old_amber_rgb = to_dib_pixel(rgb(198, 120, 10)) & 0x00ff_ffff;
+        let pixels = state.buffer.pixels();
+
+        let inspect = |rect: RECT| -> (usize, usize, usize) {
+            let mut ink = 0;
+            let mut exact_text = 0;
+            let mut old_amber = 0;
+            for y in rect.top..rect.bottom {
+                for x in rect.left..rect.right {
+                    let px = pixels[(y * w + x) as usize] & 0x00ff_ffff;
+                    if px != paper_rgb {
+                        ink += 1;
+                    }
+                    if px == text_rgb {
+                        exact_text += 1;
+                    }
+                    if px == old_amber_rgb {
+                        old_amber += 1;
+                    }
+                }
+            }
+            (ink, exact_text, old_amber)
+        };
+
+        let (pinned_ink, pinned_text, pinned_amber) = inspect(pinned_rect);
+        let (unpinned_ink, _, _) = inspect(unpinned_rect);
+        assert!(pinned_ink > unpinned_ink);
+        assert!(pinned_text > 0);
+        assert_eq!(pinned_amber, 0);
     }
 }

@@ -21,6 +21,7 @@ const IDENTITY_MAT2: MAT2 = MAT2 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MaskKey {
     glyph: char,
+    overlay: Option<char>,
     size_px: i32,
     dilate_q: u16,
 }
@@ -57,6 +58,31 @@ pub struct Icons {
 impl Icons {
     /// Draws `glyph` centered in `rect` at `size_dip` scaled for `dpi` in `color`.
     pub fn draw(&mut self, dc: HDC, glyph: char, rect: RECT, size_dip: i32, dpi: u32, color: u32) {
+        self.draw_masked(dc, (glyph, None), rect, size_dip, dpi, color);
+    }
+
+    /// Draws `base` with `overlay` composited in the same em-square, centered in `rect`.
+    pub fn draw_composite(
+        &mut self,
+        dc: HDC,
+        glyphs: (char, char),
+        rect: RECT,
+        size_dip: i32,
+        dpi: u32,
+        color: u32,
+    ) {
+        self.draw_masked(dc, (glyphs.0, Some(glyphs.1)), rect, size_dip, dpi, color);
+    }
+
+    fn draw_masked(
+        &mut self,
+        dc: HDC,
+        glyphs: (char, Option<char>),
+        rect: RECT,
+        size_dip: i32,
+        dpi: u32,
+        color: u32,
+    ) {
         if dc.is_null() || rect.right <= rect.left || rect.bottom <= rect.top {
             return;
         }
@@ -65,7 +91,8 @@ impl Icons {
         let dilate_q = (dilate_px * 100.0 + 0.5) as u16;
         let key = BitmapKey {
             mask: MaskKey {
-                glyph,
+                glyph: glyphs.0,
+                overlay: glyphs.1,
                 size_px,
                 dilate_q,
             },
@@ -131,7 +158,14 @@ impl Icons {
         }
         let dc = self.ensure_dc()?;
         let dilate_px = f32::from(key.dilate_q) / 100.0;
-        let mask = rasterize_mask(dc, FONT_STACK, key.glyph, key.size_px, dilate_px)?;
+        let mask = rasterize_mask(
+            dc,
+            FONT_STACK,
+            key.glyph,
+            key.overlay,
+            key.size_px,
+            dilate_px,
+        )?;
         if self.masks.len() >= MAX_CACHED_MASKS {
             self.masks.remove(0);
         }
@@ -159,6 +193,8 @@ struct Outline {
     width: i32,
     height: i32,
     stride: i32,
+    origin_x: i32,
+    origin_y: i32,
     gray: Vec<u8>,
 }
 
@@ -176,33 +212,48 @@ fn rasterize_mask(
     dc: HDC,
     font_stack: &str,
     glyph: char,
+    overlay: Option<char>,
     size_px: i32,
     dilate_px: f32,
 ) -> Option<Mask> {
     let k = supersample_factor(size_px);
     let em = size_px * k;
-    let outline = font_stack
+    let outlines = font_stack
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .find_map(|family| extract_glyph_outline(dc, family, glyph, em))?;
+        .find_map(|family| extract_glyph_outlines(dc, family, glyph, overlay, em))?;
+
+    let min_x = outlines.iter().map(|o| o.origin_x).min()?;
+    let min_y = outlines.iter().map(|o| -o.origin_y).min()?;
+    let max_x = outlines.iter().map(|o| o.origin_x + o.width).max()?;
+    let max_y = outlines.iter().map(|o| -o.origin_y + o.height).max()?;
+    let union_w = (max_x - min_x).max(1);
+    let union_h = (max_y - min_y).max(1);
 
     let pad_px = (dilate_px.ceil() as i32 + 1).max(2);
     let pad = pad_px * k;
-    let ow = (outline.width + pad * 2 + k - 1) / k;
-    let oh = (outline.height + pad * 2 + k - 1) / k;
+    let ow = (union_w + pad * 2 + k - 1) / k;
+    let oh = (union_h + pad * 2 + k - 1) / k;
     let cw = ow * k;
     let ch = oh * k;
-    let off_x = (cw - outline.width) / 2;
-    let off_y = (ch - outline.height) / 2;
+    let base_x = (cw - union_w) / 2 - min_x;
+    let base_y = (ch - union_h) / 2 - min_y;
 
     let mut cov = vec![0.0f32; (cw * ch) as usize];
-    for by in 0..outline.height {
-        let dst_row = ((off_y + by) * cw + off_x) as usize;
-        let src_row = (by * outline.stride) as usize;
-        for bx in 0..outline.width {
-            cov[dst_row + bx as usize] =
-                (f32::from(outline.gray[src_row + bx as usize]) / 64.0).min(1.0);
+    for outline in &outlines {
+        let off_x = base_x + outline.origin_x;
+        let off_y = base_y - outline.origin_y;
+        for by in 0..outline.height {
+            let dst_row = ((off_y + by) * cw + off_x) as usize;
+            let src_row = (by * outline.stride) as usize;
+            for bx in 0..outline.width {
+                let v = (f32::from(outline.gray[src_row + bx as usize]) / 64.0).min(1.0);
+                let idx = dst_row + bx as usize;
+                if v > cov[idx] {
+                    cov[idx] = v;
+                }
+            }
         }
     }
 
@@ -228,6 +279,7 @@ fn rasterize_mask(
     Some(Mask {
         key: MaskKey {
             glyph,
+            overlay,
             size_px,
             dilate_q: (dilate_px * 100.0 + 0.5) as u16,
         },
@@ -276,7 +328,13 @@ fn dilate_2d(src: &[f32], cw: i32, ch: i32, radius: f32) -> Vec<f32> {
     out
 }
 
-fn extract_glyph_outline(dc: HDC, family: &str, glyph: char, em: i32) -> Option<Outline> {
+fn extract_glyph_outlines(
+    dc: HDC,
+    family: &str,
+    glyph: char,
+    overlay: Option<char>,
+    em: i32,
+) -> Option<Vec<Outline>> {
     let wide_family = wide(family);
     let font = unsafe {
         CreateFontW(
@@ -301,7 +359,7 @@ fn extract_glyph_outline(dc: HDC, family: &str, glyph: char, em: i32) -> Option<
     }
 
     let previous = unsafe { SelectObject(dc, font) };
-    let outline = (|| -> Option<Outline> {
+    let outlines = (|| -> Option<Vec<Outline>> {
         // Verify GDI actually selected the requested family rather than substituting.
         let mut face_buf = [0u16; 64];
         let face_len = unsafe { GetTextFaceW(dc, face_buf.len() as i32, face_buf.as_mut_ptr()) };
@@ -317,63 +375,73 @@ fn extract_glyph_outline(dc: HDC, family: &str, glyph: char, em: i32) -> Option<
             return None;
         }
 
-        let unit = u16::try_from(u32::from(glyph)).ok()?;
-        let mut index = 0u16;
-        let count =
-            unsafe { GetGlyphIndicesW(dc, &unit, 1, &mut index, GGI_MARK_NONEXISTING_GLYPHS) };
-        if count == GDI_ERROR as u32 || index == 0xffff {
-            return None;
+        let mut result = Vec::with_capacity(if overlay.is_some() { 2 } else { 1 });
+        result.push(extract_selected_glyph(dc, glyph)?);
+        if let Some(ov) = overlay {
+            result.push(extract_selected_glyph(dc, ov)?);
         }
-
-        let mut gm = GLYPHMETRICS::default();
-        let bytes = unsafe {
-            GetGlyphOutlineW(
-                dc,
-                u32::from(glyph),
-                GGO_GRAY8_BITMAP,
-                &mut gm,
-                0,
-                null_mut(),
-                &IDENTITY_MAT2,
-            )
-        };
-        if bytes == GDI_ERROR as u32 || gm.gmBlackBoxX == 0 || gm.gmBlackBoxY == 0 {
-            return None;
-        }
-        let mut gray = vec![0u8; bytes as usize];
-        let written = unsafe {
-            GetGlyphOutlineW(
-                dc,
-                u32::from(glyph),
-                GGO_GRAY8_BITMAP,
-                &mut gm,
-                bytes,
-                gray.as_mut_ptr().cast(),
-                &IDENTITY_MAT2,
-            )
-        };
-        if written == GDI_ERROR as u32 {
-            return None;
-        }
-        let width = gm.gmBlackBoxX as i32;
-        let height = gm.gmBlackBoxY as i32;
-        let stride = (width + 3) & !3;
-        if gray.len() < (stride * height) as usize {
-            return None;
-        }
-        Some(Outline {
-            width,
-            height,
-            stride,
-            gray,
-        })
+        Some(result)
     })();
 
     unsafe {
         SelectObject(dc, previous);
         DeleteObject(font);
     }
-    outline
+    outlines
+}
+
+fn extract_selected_glyph(dc: HDC, glyph: char) -> Option<Outline> {
+    let unit = u16::try_from(u32::from(glyph)).ok()?;
+    let mut index = 0u16;
+    let count = unsafe { GetGlyphIndicesW(dc, &unit, 1, &mut index, GGI_MARK_NONEXISTING_GLYPHS) };
+    if count == GDI_ERROR as u32 || index == 0xffff {
+        return None;
+    }
+
+    let mut gm = GLYPHMETRICS::default();
+    let bytes = unsafe {
+        GetGlyphOutlineW(
+            dc,
+            u32::from(glyph),
+            GGO_GRAY8_BITMAP,
+            &mut gm,
+            0,
+            null_mut(),
+            &IDENTITY_MAT2,
+        )
+    };
+    if bytes == GDI_ERROR as u32 || gm.gmBlackBoxX == 0 || gm.gmBlackBoxY == 0 {
+        return None;
+    }
+    let mut gray = vec![0u8; bytes as usize];
+    let written = unsafe {
+        GetGlyphOutlineW(
+            dc,
+            u32::from(glyph),
+            GGO_GRAY8_BITMAP,
+            &mut gm,
+            bytes,
+            gray.as_mut_ptr().cast(),
+            &IDENTITY_MAT2,
+        )
+    };
+    if written == GDI_ERROR as u32 {
+        return None;
+    }
+    let width = gm.gmBlackBoxX as i32;
+    let height = gm.gmBlackBoxY as i32;
+    let stride = (width + 3) & !3;
+    if gray.len() < (stride * height) as usize {
+        return None;
+    }
+    Some(Outline {
+        width,
+        height,
+        stride,
+        origin_x: gm.gmptGlyphOrigin.x,
+        origin_y: gm.gmptGlyphOrigin.y,
+        gray,
+    })
 }
 
 fn create_tinted_bitmap(mask: &Mask, color: u32) -> Option<HBITMAP> {
@@ -425,9 +493,12 @@ mod tests {
     use super::*;
     use crate::win::rgb;
 
-    const TITLEBAR_GLYPHS: [char; 6] = [
+    const TITLEBAR_GLYPHS: [char; 9] = [
         '\u{E710}', // Add
+        '\u{E718}', // Pin
         '\u{E790}', // Color
+        '\u{E840}', // Pinned
+        '\u{E842}', // PinnedFill
         '\u{E896}', // Download (Desktop mode)
         '\u{E737}', // Favicon (Normal mode)
         '\u{E898}', // Upload (Top mode)
@@ -441,13 +512,13 @@ mod tests {
         assert!(!dc.is_null());
 
         for glyph in TITLEBAR_GLYPHS {
-            let mdl2 = extract_glyph_outline(dc, "Segoe MDL2 Assets", glyph, 112);
+            let mdl2 = extract_glyph_outlines(dc, "Segoe MDL2 Assets", glyph, None, 112);
             assert!(
                 mdl2.is_some(),
                 "U+{:04X} must exist in Windows 10 Segoe MDL2 Assets",
                 u32::from(glyph)
             );
-            let mask = rasterize_mask(dc, FONT_STACK, glyph, 14, BASE_DILATION_PX);
+            let mask = rasterize_mask(dc, FONT_STACK, glyph, None, 14, BASE_DILATION_PX);
             assert!(
                 mask.is_some(),
                 "U+{:04X} must rasterize from FONT_STACK",
@@ -468,6 +539,7 @@ mod tests {
             dc,
             "NonExistent Icon Font, Segoe MDL2 Assets",
             '\u{E710}',
+            None,
             14,
             BASE_DILATION_PX,
         );
@@ -483,8 +555,8 @@ mod tests {
         assert!(!dc.is_null());
 
         // Compare undilated vs dilated Add ('+') glyph, which has equal H & V strokes.
-        let thin = rasterize_mask(dc, FONT_STACK, '\u{E710}', 14, 0.0).unwrap();
-        let bold = rasterize_mask(dc, FONT_STACK, '\u{E710}', 14, 0.35).unwrap();
+        let thin = rasterize_mask(dc, FONT_STACK, '\u{E710}', None, 14, 0.0).unwrap();
+        let bold = rasterize_mask(dc, FONT_STACK, '\u{E710}', None, 14, 0.35).unwrap();
 
         let sum_alpha = |m: &Mask| -> u64 { m.alpha.iter().map(|&a| u64::from(a)).sum() };
         assert!(sum_alpha(&bold) > sum_alpha(&thin));
@@ -506,11 +578,47 @@ mod tests {
     }
 
     #[test]
+    fn composite_filled_pin_preserves_needle_and_dilation() {
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        assert!(!dc.is_null());
+
+        let sum_alpha = |m: &Mask| -> u64 { m.alpha.iter().map(|&a| u64::from(a)).sum() };
+        for stack in [FONT_STACK, "Segoe MDL2 Assets"] {
+            let outline_only =
+                rasterize_mask(dc, stack, '\u{E840}', None, 14, BASE_DILATION_PX).unwrap();
+            let fill_only =
+                rasterize_mask(dc, stack, '\u{E842}', None, 14, BASE_DILATION_PX).unwrap();
+            let thin_filled =
+                rasterize_mask(dc, stack, '\u{E840}', Some('\u{E842}'), 14, 0.0).unwrap();
+            let bold_filled = rasterize_mask(
+                dc,
+                stack,
+                '\u{E840}',
+                Some('\u{E842}'),
+                14,
+                BASE_DILATION_PX,
+            )
+            .unwrap();
+
+            assert!(sum_alpha(&bold_filled) > sum_alpha(&outline_only));
+            assert!(sum_alpha(&bold_filled) > sum_alpha(&fill_only));
+            assert!(sum_alpha(&bold_filled) > sum_alpha(&thin_filled));
+            assert!(bold_filled.width > fill_only.width);
+            assert!(bold_filled.height > fill_only.height);
+        }
+
+        unsafe {
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
     fn bitmap_cache_reuses_entries_and_creates_premultiplied_dib() {
         let mut icons = Icons::default();
         let key = BitmapKey {
             mask: MaskKey {
                 glyph: '\u{E790}',
+                overlay: None,
                 size_px: 13,
                 dilate_q: 30,
             },
