@@ -1,6 +1,6 @@
 use crate::{
     app::{self, with_app},
-    editor::{Brushes, Fonts, Palette, mix_color},
+    editor::{Brushes, Palette, mix_color},
     icons::Icons,
     storage::{self, DEFAULT_CUSTOM_COLOR},
     tags,
@@ -14,6 +14,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::Once,
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::{
@@ -22,23 +23,32 @@ use windows_sys::{
         Graphics::Gdi::*,
         Storage::FileSystem::FileTimeToLocalFileTime,
         System::{
-            Com::CoTaskMemFree,
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            },
             LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         },
         UI::{
             Controls::Dialogs::{CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW},
             Controls::*,
-            HiDpi::GetDpiForWindow,
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
             Input::KeyboardAndMouse::*,
-            Shell::*,
+            Shell::{
+                FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+                SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+            },
             WindowsAndMessaging::*,
         },
     },
+    core::{GUID, HRESULT},
     w,
 };
 
 const MANAGER: *const u16 = w!("tackmd.Manager");
 const FORM: *const u16 = w!("tackmd.Form");
+const PROMPT: *const u16 = w!("tackmd.Prompt");
+const FORM_VISUALS_PROP: *const u16 = w!("tackmd.FormVisuals");
 const REFRESH: u32 = WM_APP + 20;
 const REFRESH_TIMER: usize = 20;
 
@@ -55,12 +65,24 @@ const BG_TOOLBAR: u32 = rgb(32, 32, 35);
 const BG_SIDEBAR: u32 = rgb(26, 26, 29);
 const BG_CANVAS: u32 = rgb(23, 23, 25);
 const BG_STATUS: u32 = rgb(28, 28, 30);
+const BG_DIALOG: u32 = rgb(30, 30, 34);
+const BG_FOOTER: u32 = rgb(24, 24, 27);
 const BORDER_SUBTLE: u32 = rgb(52, 52, 56);
 
 const BTN_BG: u32 = rgb(43, 43, 47);
 const BTN_HOVER: u32 = rgb(55, 55, 60);
 const BTN_PRESS: u32 = rgb(35, 35, 39);
 const BTN_BORDER: u32 = rgb(72, 72, 78);
+
+const ACCENT_BG: u32 = rgb(56, 122, 232);
+const ACCENT_HOVER: u32 = rgb(72, 138, 245);
+const ACCENT_PRESS: u32 = rgb(44, 102, 204);
+const ACCENT_BORDER: u32 = rgb(88, 152, 250);
+
+const DANGER_BG: u32 = rgb(196, 56, 62);
+const DANGER_HOVER: u32 = rgb(216, 72, 78);
+const DANGER_PRESS: u32 = rgb(168, 44, 50);
+const DANGER_BORDER: u32 = rgb(228, 96, 102);
 
 const SEARCH_BG: u32 = rgb(38, 38, 41);
 const SEARCH_BORDER: u32 = rgb(68, 68, 74);
@@ -75,34 +97,41 @@ const TAG_HOVER_BG: u32 = rgb(39, 39, 44);
 const TAG_SEL_MUTED: u32 = rgb(176, 204, 236);
 
 const CARD_SEL_RING: u32 = rgb(78, 154, 248);
-const STATUS_DANGER_HOVER: u32 = rgb(95, 42, 46);
-const STATUS_DANGER_TEXT: u32 = rgb(248, 148, 148);
 
 const SCROLL_THUMB: u32 = rgb(76, 76, 84);
 const SCROLL_THUMB_HOVER: u32 = rgb(104, 104, 114);
 
 pub fn register() -> io::Result<()> {
-    for (class, proc, brush, style) in [
+    enable_dark_menus();
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let app_icon = unsafe { LoadIconW(instance, crate::win::APP_ICON) };
+    for (class, proc, icon, style) in [
         (
             MANAGER,
             manager_proc as WNDPROCFunction,
-            null_mut(),
+            app_icon,
             CS_DBLCLKS,
         ),
         (
             FORM,
             form_proc as WNDPROCFunction,
-            (COLOR_BTNFACE + 1) as HBRUSH,
+            null_mut(),
+            0,
+        ),
+        (
+            PROMPT,
+            prompt_proc as WNDPROCFunction,
+            null_mut(),
             0,
         ),
     ] {
         let spec = WNDCLASSW {
             style,
             lpfnWndProc: Some(proc),
-            hInstance: unsafe { GetModuleHandleW(null()) },
-            hIcon: unsafe { LoadIconW(GetModuleHandleW(null()), crate::win::APP_ICON) },
+            hInstance: instance,
+            hIcon: icon,
             hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-            hbrBackground: brush,
+            hbrBackground: null_mut(),
             lpszClassName: class,
             ..Default::default()
         };
@@ -116,6 +145,7 @@ pub fn register() -> io::Result<()> {
 type WNDPROCFunction = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 pub fn open() {
+    enable_dark_menus();
     let Some(existing) = with_app(|app| app.manager) else {
         return;
     };
@@ -157,10 +187,41 @@ pub fn refresh_soon(hwnd: HWND) {
     }
 }
 
+fn enable_dark_menus() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+        type FlushMenuThemesFn = unsafe extern "system" fn();
+        unsafe {
+            let lib = LoadLibraryW(w!("uxtheme.dll"));
+            if lib.is_null() {
+                return;
+            }
+            if let Some(proc) = GetProcAddress(lib, 135usize as *const u8) {
+                let set_mode: SetPreferredAppModeFn = std::mem::transmute(proc);
+                let _ = set_mode(2); // ForceDark for modern dark context menus
+            }
+            if let Some(proc) = GetProcAddress(lib, 136usize as *const u8) {
+                let flush: FlushMenuThemesFn = std::mem::transmute(proc);
+                flush();
+            }
+            FreeLibrary(lib);
+        }
+    });
+}
+
 fn apply_dark_chrome(hwnd: HWND) {
     type DwmSetWindowAttributeFn =
         unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+    type AllowDarkModeForWindowFn = unsafe extern "system" fn(HWND, i32) -> i32;
     unsafe {
+        if let Some(ux) = Some(LoadLibraryW(w!("uxtheme.dll"))).filter(|h| !h.is_null()) {
+            if let Some(proc) = GetProcAddress(ux, 133usize as *const u8) {
+                let allow_dark: AllowDarkModeForWindowFn = std::mem::transmute(proc);
+                let _ = allow_dark(hwnd, 1);
+            }
+            FreeLibrary(ux);
+        }
         let lib = LoadLibraryW(w!("dwmapi.dll"));
         if lib.is_null() {
             return;
@@ -178,6 +239,86 @@ fn apply_dark_chrome(hwnd: HWND) {
             let _ = set_attr(hwnd, 34, (&border as *const u32).cast(), 4);
         }
         FreeLibrary(lib);
+    }
+}
+
+fn create_dialog_window(
+    class: *const u16,
+    title: &str,
+    owner: HWND,
+    client_w: i32,
+    client_h: i32,
+    params: *const c_void,
+) -> HWND {
+    let title = wide(title);
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let ex_style = WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME;
+    unsafe {
+        let monitor = if !owner.is_null() && IsWindow(owner) != 0 && IsWindowVisible(owner) != 0 {
+            MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
+        } else {
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor);
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info);
+        let area = info.rcWork;
+        let mut dpi_x = 96;
+        let mut dpi_y = 96;
+        windows_sys::Win32::UI::HiDpi::GetDpiForMonitor(
+            monitor,
+            windows_sys::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
+            &mut dpi_x,
+            &mut dpi_y,
+        );
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: scale(client_w, dpi_x),
+            bottom: scale(client_h, dpi_y),
+        };
+        AdjustWindowRectExForDpi(&mut rect, style, 0, ex_style, dpi_x);
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+
+        let (x, y) = if !owner.is_null() && IsWindow(owner) != 0 && IsWindowVisible(owner) != 0 {
+            let owner_rect = window_rect(owner);
+            let cx = owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2;
+            let cy = owner_rect.top + (owner_rect.bottom - owner_rect.top - height) / 2;
+            (
+                cx.clamp(area.left, (area.right - width).max(area.left)),
+                cy.clamp(area.top, (area.bottom - height).max(area.top)),
+            )
+        } else {
+            (
+                area.left + (area.right - area.left - width).max(0) / 2,
+                area.top + (area.bottom - area.top - height).max(0) / 2,
+            )
+        };
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class,
+            title.as_ptr(),
+            style,
+            x,
+            y,
+            width,
+            height,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            params,
+        );
+        if !hwnd.is_null() {
+            apply_dark_chrome(hwnd);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, 0);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, 0);
+        }
+        hwnd
     }
 }
 
@@ -328,15 +469,6 @@ struct TagRow {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StatusAction {
-    ToggleOpen,
-    EditTags,
-    Rename,
-    Color,
-    Delete,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum HitTarget {
     NewNoteBtn,
     NewTagBtn,
@@ -347,7 +479,6 @@ enum HitTarget {
     CardPin(usize),
     Card(usize),
     GridScrollbar,
-    StatusAction(StatusAction),
 }
 
 struct CardLayout {
@@ -378,7 +509,6 @@ struct Layout {
     grid_scroll_track: RECT,
     grid_scroll_thumb: RECT,
     status_rect: RECT,
-    status_actions: Vec<(StatusAction, RECT, &'static str)>,
     resize_grip: RECT,
 }
 
@@ -859,8 +989,7 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                         | HitTarget::SettingsBtn
                         | HitTarget::SortBtn
                         | HitTarget::TagRow(_)
-                        | HitTarget::CardPin(_)
-                        | HitTarget::StatusAction(_),
+                        | HitTarget::CardPin(_),
                     ) => IDC_HAND,
                     _ => IDC_ARROW,
                 };
@@ -1394,49 +1523,6 @@ fn recompute_layout_for(state: &mut Manager, w: i32, h: i32, dpi: u32) -> RECT {
             bottom: h,
         };
 
-        l.status_actions.clear();
-        if !state.selected.is_empty() {
-            let any_closed = state
-                .selected
-                .iter()
-                .any(|p| state.notes.iter().find(|n| &n.path == p).is_some_and(|n| !n.open));
-            let open_label = if any_closed { "Show" } else { "Hide" };
-            let mut items: Vec<(StatusAction, &'static str)> = vec![
-                (StatusAction::ToggleOpen, open_label),
-                (StatusAction::EditTags, "Tags"),
-            ];
-            if state.selected.len() == 1 {
-                items.push((StatusAction::Rename, "Rename"));
-            }
-            items.push((StatusAction::Color, "Color"));
-            items.push((StatusAction::Delete, "Delete"));
-
-            let mut cursor_x = l.resize_grip.left - s(8);
-            for (action, label) in items.into_iter().rev() {
-                let bw = s(match action {
-                    StatusAction::Rename => 58,
-                    StatusAction::Delete => 54,
-                    StatusAction::Color => 48,
-                    _ => 48,
-                });
-                let left = cursor_x - bw;
-                if left < l.status_rect.left + s(150) {
-                    break;
-                }
-                l.status_actions.push((
-                    action,
-                    RECT {
-                        left,
-                        top: l.status_rect.top + s(3),
-                        right: cursor_x,
-                        bottom: l.status_rect.bottom - s(3),
-                    },
-                    label,
-                ));
-                cursor_x = left - s(4);
-            }
-        }
-
     l.search_edit
 }
 
@@ -1477,13 +1563,6 @@ fn hit_test(state: &Manager, _hwnd: HWND, x: i32, y: i32) -> Option<HitTarget> {
             }
             if in_rect(card.rect) {
                 return Some(HitTarget::Card(card.visible_idx));
-            }
-        }
-    }
-    if in_rect(l.status_rect) {
-        for &(action, rect, _) in &l.status_actions {
-            if in_rect(rect) {
-                return Some(HitTarget::StatusAction(action));
             }
         }
     }
@@ -1602,7 +1681,6 @@ fn on_left_up(hwnd: HWND, x: i32, y: i32) {
         SortMenu(POINT),
         SelectTag(TagFilter),
         TogglePin(PathBuf),
-        Status(StatusAction),
     }
 
     let action = with_manager(hwnd, |state| {
@@ -1654,7 +1732,6 @@ fn on_left_up(hwnd: HWND, x: i32, y: i32) {
                 select_card(state, vis_idx);
                 Pending::None
             }
-            Some(HitTarget::StatusAction(act)) => Pending::Status(act),
             _ => Pending::None,
         }
     })
@@ -1686,7 +1763,6 @@ fn on_left_up(hwnd: HWND, x: i32, y: i32) {
             populate(hwnd);
         }
         Pending::TogglePin(path) => toggle_open(hwnd, &[path]),
-        Pending::Status(act) => run_status_action(hwnd, act),
     }
 }
 
@@ -1996,38 +2072,6 @@ fn selected_paths(hwnd: HWND) -> Vec<PathBuf> {
     with_manager(hwnd, |s| s.selected.iter().cloned().collect()).unwrap_or_default()
 }
 
-fn run_status_action(hwnd: HWND, action: StatusAction) {
-    let paths = selected_paths(hwnd);
-    if paths.is_empty() {
-        return;
-    }
-    match action {
-        StatusAction::ToggleOpen => toggle_open(hwnd, &paths),
-        StatusAction::EditTags => edit_note_tags(hwnd, &paths),
-        StatusAction::Rename if paths.len() == 1 => rename_note(hwnd, &paths[0]),
-        StatusAction::Rename => (),
-        StatusAction::Color => {
-            let mut pt = POINT::default();
-            with_manager(hwnd, |s| {
-                if let Some((_, rect, _)) = s
-                    .layout
-                    .status_actions
-                    .iter()
-                    .find(|(a, _, _)| *a == StatusAction::Color)
-                {
-                    pt.x = rect.left;
-                    pt.y = rect.top;
-                }
-            });
-            unsafe {
-                ClientToScreen(hwnd, &mut pt);
-            }
-            show_color_menu(hwnd, pt, &paths);
-        }
-        StatusAction::Delete => delete_notes(hwnd, &paths),
-    }
-}
-
 fn create_new_note(hwnd: HWND) {
     let Some((title, _)) = form(hwnd, "New note", "Name", "", None) else {
         return;
@@ -2163,21 +2207,25 @@ fn rename_note(hwnd: HWND, path: &Path) {
 }
 
 fn delete_notes(hwnd: HWND, paths: &[PathBuf]) {
-    let prompt = if paths.len() == 1 {
-        format!("Delete \u{2018}{}\u{2019} from disk?", paths[0].display())
-    } else {
-        format!("Delete {} selected notes from disk?", paths.len())
-    };
-    let question = wide(prompt);
-    if unsafe {
-        MessageBoxW(
-            hwnd,
-            question.as_ptr(),
-            w!("tackmd"),
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+    let (title, prompt) = if paths.len() == 1 {
+        (
+            "Delete note",
+            format!("Delete \u{2018}{}\u{2019}?", paths[0].display()),
         )
-    } != IDYES
-    {
+    } else {
+        (
+            "Delete notes",
+            format!("Delete {} selected notes?", paths.len()),
+        )
+    };
+    if !confirm_dialog(
+        hwnd,
+        title,
+        &prompt,
+        Some("This permanently removes the file from disk."),
+        "Delete",
+        true,
+    ) {
         return;
     }
     let result = with_app(|app| {
@@ -2260,29 +2308,6 @@ fn show_sort_menu(hwnd: HWND, pt: POINT) {
         s.grid_scroll = 0;
     });
     populate(hwnd);
-}
-
-fn show_color_menu(hwnd: HWND, pt: POINT, paths: &[PathBuf]) {
-    let cmd = popup(
-        hwnd,
-        pt.x,
-        pt.y,
-        &[
-            (50, "Yellow", 0),
-            (51, "Light", 0),
-            (52, "Dark", 0),
-            (53, "Pink", 0),
-            (54, "Green", 0),
-            (55, "Blue", 0),
-            (56, "Purple", 0),
-            (57, "Custom\u{2026}", 0),
-        ],
-    );
-    match cmd {
-        50..=56 => apply_color_to_notes(hwnd, paths, app::theme_color((cmd - 50) as u8)),
-        57 => choose_custom_color(hwnd, paths),
-        _ => (),
-    }
 }
 
 fn show_card_context_menu(hwnd: HWND, pt: POINT, paths: &[PathBuf], any_closed: bool) {
@@ -2420,19 +2445,17 @@ fn show_tag_context_menu(hwnd: HWND, pt: POINT, tag: &str, count: usize) {
             }
         }
         3 => {
-            if count > 0 {
-                let msg = wide(format!("Remove #{tag} from {count} note(s)?"));
-                if unsafe {
-                    MessageBoxW(
-                        hwnd,
-                        msg.as_ptr(),
-                        w!("tackmd"),
-                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-                    )
-                } != IDYES
-                {
-                    return;
-                }
+            if count > 0
+                && !confirm_dialog(
+                    hwnd,
+                    "Remove tag",
+                    &format!("Remove #{tag} from {count} note(s)?"),
+                    Some("Notes themselves are kept; only the tag is removed."),
+                    "Remove",
+                    true,
+                )
+            {
+                return;
             }
             let result = with_app(|app| app.rename_or_remove_tag(tag, None))
                 .unwrap_or_else(|| Err(last_error()));
@@ -2793,30 +2816,6 @@ fn render_manager(
                     s(3) as f32,
                     thumb_color,
                     None,
-                );
-            }
-
-            // Status bar selection action pills
-            for &(action, act_rect, _) in &l.status_actions {
-                let hovered = state.hover == Some(HitTarget::StatusAction(action));
-                let bg = if hovered {
-                    if action == StatusAction::Delete {
-                        STATUS_DANGER_HOVER
-                    } else {
-                        BTN_HOVER
-                    }
-                } else {
-                    BTN_BG
-                };
-                fill_round_rect_px(
-                    pixels,
-                    width,
-                    height,
-                    None,
-                    act_rect,
-                    s(4) as f32,
-                    bg,
-                    Some((BORDER_SUBTLE, 1.0)),
                 );
             }
 
@@ -3247,24 +3246,6 @@ fn render_manager(
             DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
         );
 
-        for &(action, act_rect, label) in &l.status_actions {
-            let color = if action == StatusAction::Delete
-                && state.hover == Some(HitTarget::StatusAction(action))
-            {
-                STATUS_DANGER_TEXT
-            } else {
-                TEXT_PRIMARY
-            };
-            draw_text(
-                dc,
-                state.fonts.small,
-                label,
-                act_rect,
-                color,
-                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-            );
-        }
-
         unsafe {
             RestoreDC(dc, saved);
         }
@@ -3669,6 +3650,558 @@ struct Form {
     done: bool,
 }
 
+#[derive(Default)]
+struct FormVisuals {
+    buffer: BackBuffer,
+    fonts: ManagerFonts,
+    brushes: Brushes,
+    input_rect: RECT,
+    footer_top: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonTone {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+struct StyledButton {
+    orig: WNDPROCFunction,
+    tone: ButtonTone,
+    bg_around: u32,
+    hover: bool,
+    tracking: bool,
+    buffer: BackBuffer,
+    fonts: ManagerFonts,
+}
+
+struct StyledCheckbox {
+    orig: WNDPROCFunction,
+    bg_around: u32,
+    hover: bool,
+    tracking: bool,
+    buffer: BackBuffer,
+    fonts: ManagerFonts,
+    icons: Icons,
+}
+
+struct StyledEdit {
+    orig: WNDPROCFunction,
+}
+
+fn subclass_button(hwnd: HWND, tone: ButtonTone, bg_around: u32) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if orig == 0 {
+            return;
+        }
+        let state = Box::new(RefCell::new(StyledButton {
+            orig: std::mem::transmute::<isize, WNDPROCFunction>(orig),
+            tone,
+            bg_around,
+            hover: false,
+            tracking: false,
+            buffer: BackBuffer::default(),
+            fonts: ManagerFonts::default(),
+        }));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, styled_button_proc as *const () as isize);
+    }
+}
+
+unsafe extern "system" fn styled_button_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut RefCell<StyledButton>;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    let orig = unsafe { (*ptr).borrow().orig };
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_SETCURSOR => {
+            if (lp as u16) as u32 == HTCLIENT {
+                let cursor = if unsafe { IsWindowEnabled(hwnd) } != 0 {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                unsafe {
+                    SetCursor(LoadCursorW(null_mut(), cursor));
+                }
+                return 1;
+            }
+        }
+        WM_MOUSEMOVE => {
+            let need_paint = {
+                let mut state = unsafe { (*ptr).borrow_mut() };
+                if !state.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        TrackMouseEvent(&mut tme);
+                    }
+                    state.tracking = true;
+                }
+                if !state.hover {
+                    state.hover = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_paint {
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+        }
+        WM_MOUSELEAVE => {
+            {
+                let mut state = unsafe { (*ptr).borrow_mut() };
+                state.tracking = false;
+                state.hover = false;
+            }
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        WM_ENABLE | WM_SETFOCUS | WM_KILLFOCUS | BM_SETSTATE | BM_SETSTYLE | WM_SETTEXT
+        | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_KEYDOWN | WM_KEYUP => {
+            let res = unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) };
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+                UpdateWindow(hwnd);
+            }
+            return res;
+        }
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let target = unsafe { BeginPaint(hwnd, &mut paint) };
+            if !target.is_null() {
+                let rect = client_rect(hwnd);
+                let width = rect.right;
+                let height = rect.bottom;
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let enabled = unsafe { IsWindowEnabled(hwnd) } != 0;
+                let btn_state = unsafe { SendMessageW(hwnd, BM_GETSTATE, 0, 0) } as u32;
+                let pressed = (btn_state & BST_PUSHED) != 0;
+                let focused =
+                    unsafe { GetFocus() == hwnd } || (btn_state & BST_FOCUS) != 0;
+                let label = text(hwnd);
+
+                let mut state = unsafe { (*ptr).borrow_mut() };
+                let hover = state.hover;
+                let tone = state.tone;
+                let bg_around = state.bg_around;
+                state.fonts.ensure(dpi);
+                let font = match tone {
+                    ButtonTone::Primary | ButtonTone::Danger => state.fonts.ui_semibold,
+                    ButtonTone::Secondary => state.fonts.ui,
+                };
+                if let Some(dc) = state.buffer.begin(target, width, height) {
+                    let (fill, border, text_color) = if !enabled {
+                        (rgb(42, 42, 47), rgb(56, 56, 62), TEXT_DIM)
+                    } else {
+                        match tone {
+                            ButtonTone::Primary => (
+                                if pressed {
+                                    ACCENT_PRESS
+                                } else if hover {
+                                    ACCENT_HOVER
+                                } else {
+                                    ACCENT_BG
+                                },
+                                if focused {
+                                    rgb(154, 200, 255)
+                                } else {
+                                    ACCENT_BORDER
+                                },
+                                rgb(255, 255, 255),
+                            ),
+                            ButtonTone::Danger => (
+                                if pressed {
+                                    DANGER_PRESS
+                                } else if hover {
+                                    DANGER_HOVER
+                                } else {
+                                    DANGER_BG
+                                },
+                                if focused {
+                                    rgb(252, 168, 172)
+                                } else {
+                                    DANGER_BORDER
+                                },
+                                rgb(255, 255, 255),
+                            ),
+                            ButtonTone::Secondary => (
+                                if pressed {
+                                    BTN_PRESS
+                                } else if hover {
+                                    BTN_HOVER
+                                } else {
+                                    BTN_BG
+                                },
+                                if focused { SEARCH_FOCUS } else { BTN_BORDER },
+                                TEXT_PRIMARY,
+                            ),
+                        }
+                    };
+                    let pixels = state.buffer.pixels();
+                    fill_rect_px(pixels, width, height, rect, bg_around);
+                    let border_width = if focused { 1.5 } else { 1.0 };
+                    fill_round_rect_px(
+                        pixels,
+                        width,
+                        height,
+                        None,
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: width,
+                            bottom: height,
+                        },
+                        scale(5, dpi) as f32,
+                        fill,
+                        Some((border, border_width)),
+                    );
+                    let saved = unsafe { SaveDC(dc) };
+                    unsafe {
+                        SetBkMode(dc, TRANSPARENT as i32);
+                    }
+                    draw_text(
+                        dc,
+                        font,
+                        &label,
+                        rect,
+                        text_color,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                    );
+                    unsafe {
+                        RestoreDC(dc, saved);
+                    }
+                    state.buffer.end(target, width, height);
+                }
+                unsafe {
+                    EndPaint(hwnd, &paint);
+                }
+            }
+            return 0;
+        }
+        WM_NCDESTROY => {
+            let res = unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            return res;
+        }
+        _ => (),
+    }
+    unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) }
+}
+
+fn subclass_checkbox(hwnd: HWND, bg_around: u32) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if orig == 0 {
+            return;
+        }
+        let state = Box::new(RefCell::new(StyledCheckbox {
+            orig: std::mem::transmute::<isize, WNDPROCFunction>(orig),
+            bg_around,
+            hover: false,
+            tracking: false,
+            buffer: BackBuffer::default(),
+            fonts: ManagerFonts::default(),
+            icons: Icons::default(),
+        }));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            styled_checkbox_proc as *const () as isize,
+        );
+    }
+}
+
+unsafe extern "system" fn styled_checkbox_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut RefCell<StyledCheckbox>;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    let orig = unsafe { (*ptr).borrow().orig };
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_SETCURSOR => {
+            if (lp as u16) as u32 == HTCLIENT {
+                let cursor = if unsafe { IsWindowEnabled(hwnd) } != 0 {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                unsafe {
+                    SetCursor(LoadCursorW(null_mut(), cursor));
+                }
+                return 1;
+            }
+        }
+        WM_MOUSEMOVE => {
+            let need_paint = {
+                let mut state = unsafe { (*ptr).borrow_mut() };
+                if !state.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        TrackMouseEvent(&mut tme);
+                    }
+                    state.tracking = true;
+                }
+                if !state.hover {
+                    state.hover = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_paint {
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+        }
+        WM_MOUSELEAVE => {
+            {
+                let mut state = unsafe { (*ptr).borrow_mut() };
+                state.tracking = false;
+                state.hover = false;
+            }
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        BM_SETCHECK | WM_ENABLE | WM_SETFOCUS | WM_KILLFOCUS | WM_LBUTTONDOWN | WM_LBUTTONUP
+        | WM_CAPTURECHANGED | WM_KEYDOWN | WM_KEYUP => {
+            let res = unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) };
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+                UpdateWindow(hwnd);
+            }
+            return res;
+        }
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let target = unsafe { BeginPaint(hwnd, &mut paint) };
+            if !target.is_null() {
+                let rect = client_rect(hwnd);
+                let width = rect.right;
+                let height = rect.bottom;
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let s = |v| scale(v, dpi);
+                let enabled = unsafe { IsWindowEnabled(hwnd) } != 0;
+                let checked = unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) } == 1;
+                let btn_state = unsafe { SendMessageW(hwnd, BM_GETSTATE, 0, 0) } as u32;
+                let focused =
+                    unsafe { GetFocus() == hwnd } || (btn_state & BST_FOCUS) != 0;
+                let label = text(hwnd);
+
+                let mut state = unsafe { (*ptr).borrow_mut() };
+                let hover = state.hover && enabled;
+                let bg_around = state.bg_around;
+                state.fonts.ensure(dpi);
+                let font = state.fonts.ui;
+                if let Some(dc) = state.buffer.begin(target, width, height) {
+                    let box_sz = s(18);
+                    let box_top = (height - box_sz) / 2;
+                    let box_rect = RECT {
+                        left: s(2),
+                        top: box_top,
+                        right: s(2) + box_sz,
+                        bottom: box_top + box_sz,
+                    };
+                    let (box_fill, box_border, border_w) = if !enabled {
+                        if checked {
+                            (rgb(66, 70, 82), rgb(84, 88, 100), 1.0)
+                        } else {
+                            (rgb(34, 34, 38), rgb(64, 64, 70), 1.0)
+                        }
+                    } else if checked {
+                        (
+                            if hover { ACCENT_HOVER } else { ACCENT_BG },
+                            if focused {
+                                rgb(154, 200, 255)
+                            } else {
+                                ACCENT_BORDER
+                            },
+                            if focused { 1.5 } else { 1.0 },
+                        )
+                    } else {
+                        (
+                            if hover { rgb(48, 48, 54) } else { SEARCH_BG },
+                            if focused {
+                                SEARCH_FOCUS
+                            } else if hover {
+                                rgb(174, 174, 184)
+                            } else {
+                                rgb(126, 126, 136)
+                            },
+                            if focused { 1.5 } else { 1.0 },
+                        )
+                    };
+
+                    let pixels = state.buffer.pixels();
+                    fill_rect_px(pixels, width, height, rect, bg_around);
+                    fill_round_rect_px(
+                        pixels,
+                        width,
+                        height,
+                        None,
+                        box_rect,
+                        s(4) as f32,
+                        box_fill,
+                        Some((box_border, border_w)),
+                    );
+
+                    let saved = unsafe { SaveDC(dc) };
+                    unsafe {
+                        SetBkMode(dc, TRANSPARENT as i32);
+                    }
+                    if checked {
+                        let check_color = if enabled {
+                            rgb(255, 255, 255)
+                        } else {
+                            rgb(174, 178, 188)
+                        };
+                        state
+                            .icons
+                            .draw(dc, '\u{E73E}', box_rect, 11, dpi, check_color);
+                    }
+                    draw_text(
+                        dc,
+                        font,
+                        &label,
+                        RECT {
+                            left: box_rect.right + s(10),
+                            top: 0,
+                            right: width,
+                            bottom: height,
+                        },
+                        if enabled { TEXT_PRIMARY } else { TEXT_DIM },
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    unsafe {
+                        RestoreDC(dc, saved);
+                    }
+                    state.buffer.end(target, width, height);
+                }
+                unsafe {
+                    EndPaint(hwnd, &paint);
+                }
+            }
+            return 0;
+        }
+        WM_NCDESTROY => {
+            let res = unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            return res;
+        }
+        _ => (),
+    }
+    unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) }
+}
+
+fn subclass_form_edit(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if orig == 0 {
+            return;
+        }
+        let state = Box::new(StyledEdit {
+            orig: std::mem::transmute::<isize, WNDPROCFunction>(orig),
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, form_edit_proc as *const () as isize);
+    }
+}
+
+unsafe extern "system" fn form_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut StyledEdit;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    let orig = unsafe { (*ptr).orig };
+    match msg {
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let res = unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) };
+            let parent = unsafe { GetParent(hwnd) };
+            if !parent.is_null() {
+                if let Some(vis) = form_visuals(parent) {
+                    let input_rect = vis.borrow().input_rect;
+                    unsafe {
+                        InvalidateRect(parent, &input_rect, 0);
+                    }
+                }
+            }
+            return res;
+        }
+        WM_KEYDOWN => {
+            if wp as u16 == b'A' as u16 && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0 {
+                unsafe {
+                    SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                }
+                return 0;
+            }
+        }
+        WM_CHAR if matches!(wp as u16, 1 | 13 | 27) => {
+            return 0;
+        }
+        WM_NCDESTROY => {
+            let res = unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            return res;
+        }
+        _ => (),
+    }
+    unsafe { CallWindowProcW(Some(orig), hwnd, msg, wp, lp) }
+}
+
 fn form(
     owner: HWND,
     title: &str,
@@ -3676,6 +4209,7 @@ fn form(
     initial: &str,
     options: Option<SettingsOptions>,
 ) -> Option<(String, SettingsOptions)> {
+    enable_dark_menus();
     let mut state = Box::new(RefCell::new(Form {
         initial: initial.to_owned(),
         label: label.to_owned(),
@@ -3683,13 +4217,17 @@ fn form(
         result: None,
         done: false,
     }));
-    let hwnd = create_window(
+    let (client_w, client_h) = if options.is_some() {
+        (540, 224)
+    } else {
+        (400, 154)
+    };
+    let hwnd = create_dialog_window(
         FORM,
         title,
         owner,
-        if options.is_some() { 520 } else { 360 },
-        if options.is_some() { 212 } else { 150 },
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        client_w,
+        client_h,
         (&mut *state as *mut RefCell<Form>).cast(),
     );
     if hwnd.is_null() {
@@ -3712,17 +4250,22 @@ fn form(
                 }
                 break;
             }
-            if message.message == WM_KEYDOWN
-                && IsChild(hwnd, message.hwnd) != 0
-                && matches!(message.wParam as u16, 13 | 27)
-            {
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    if message.wParam == 13 { IDOK } else { IDCANCEL } as WPARAM,
-                    0,
-                );
-            } else if IsDialogMessageW(hwnd, &message) == 0 {
+            if message.message == WM_KEYDOWN && IsChild(hwnd, message.hwnd) != 0 {
+                let key = message.wParam as u16;
+                if key == 27 {
+                    SendMessageW(hwnd, WM_COMMAND, IDCANCEL as WPARAM, 0);
+                    continue;
+                }
+                if key == 13 {
+                    let is_button = GetDlgCtrlID(message.hwnd) == BROWSE as i32
+                        || GetDlgCtrlID(message.hwnd) == IDCANCEL;
+                    if !is_button {
+                        SendMessageW(hwnd, WM_COMMAND, IDOK as WPARAM, 0);
+                        continue;
+                    }
+                }
+            }
+            if IsDialogMessageW(hwnd, &message) == 0 {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -3769,14 +4312,30 @@ pub fn settings(owner: HWND) {
     }
 }
 
-thread_local! { static UI_FONTS: RefCell<Fonts> = RefCell::new(Fonts::default()); }
+fn form_visuals(hwnd: HWND) -> Option<&'static RefCell<FormVisuals>> {
+    let ptr = unsafe { GetPropW(hwnd, FORM_VISUALS_PROP) } as *const RefCell<FormVisuals>;
+    unsafe { ptr.as_ref() }
+}
 
 fn apply_form_font(hwnd: HWND) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    let font = UI_FONTS.with(|cache| cache.borrow_mut().get(dpi, 0, 0));
+    let Some(vis) = form_visuals(hwnd) else {
+        return;
+    };
+    let (ui_font, label_font) = {
+        let mut vis = vis.borrow_mut();
+        vis.fonts.ensure(dpi);
+        (vis.fonts.ui, vis.fonts.ui_semibold)
+    };
     unsafe {
         let mut child = GetWindow(hwnd, GW_CHILD);
         while !child.is_null() {
+            let id = GetDlgCtrlID(child);
+            let font = if id == LABEL as i32 {
+                label_font
+            } else {
+                ui_font
+            };
             SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
             child = GetWindow(child, GW_HWNDNEXT);
         }
@@ -3809,47 +4368,156 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 1;
         }
         WM_CREATE => {
+            let visuals = Box::new(RefCell::new(FormVisuals::default()));
+            unsafe {
+                SetPropW(hwnd, FORM_VISUALS_PROP, Box::into_raw(visuals) as HANDLE);
+            }
             if let Some(state) = form_state(hwnd) {
                 let state = state.borrow();
-                child(hwnd, w!("STATIC"), &state.label, 0, 0, LABEL);
-                child(
+                child(hwnd, w!("STATIC"), &state.label, 0x80, 0, LABEL);
+                let edit = child(
                     hwnd,
                     w!("EDIT"),
                     &state.initial,
                     ES_AUTOHSCROLL as u32 | WS_TABSTOP,
-                    WS_EX_CLIENTEDGE,
+                    0,
                     VALUE,
                 );
+                subclass_form_edit(edit);
                 if let Some(options) = state.options {
-                    button(
+                    let check = button(
                         hwnd,
                         "Keep normal windows visible on Show Desktop",
                         CHECK,
                         BS_AUTOCHECKBOX as u32,
                     );
-                    button(
+                    let taskbar = button(
                         hwnd,
                         "Show taskbar icon in normal window mode",
                         TASKBAR_CHECK,
                         BS_AUTOCHECKBOX as u32,
                     );
-                    button(hwnd, "Browse\u{2026}", BROWSE, 0);
+                    let browse_btn = button(hwnd, "Browse\u{2026}", BROWSE, 0);
+                    subclass_checkbox(check, BG_DIALOG);
+                    subclass_checkbox(taskbar, BG_DIALOG);
+                    subclass_button(browse_btn, ButtonTone::Secondary, BG_DIALOG);
                     unsafe {
-                        SendMessageW(
-                            item(hwnd, TASKBAR_CHECK),
-                            BM_SETCHECK,
-                            usize::from(options.normal_taskbar),
-                            0,
-                        );
+                        SendMessageW(taskbar, BM_SETCHECK, usize::from(options.normal_taskbar), 0);
                     }
                     sync_settings_checks(hwnd, options.resistant, options.normal_taskbar);
                 }
-                button(hwnd, "OK", IDOK as u16, BS_DEFPUSHBUTTON as u32);
-                button(hwnd, "Cancel", IDCANCEL as u16, 0);
+                let ok_label = if state.options.is_some() {
+                    "Save"
+                } else {
+                    "OK"
+                };
+                let ok_btn = button(hwnd, ok_label, IDOK as u16, BS_DEFPUSHBUTTON as u32);
+                let cancel_btn = button(hwnd, "Cancel", IDCANCEL as u16, 0);
+                subclass_button(ok_btn, ButtonTone::Primary, BG_FOOTER);
+                subclass_button(cancel_btn, ButtonTone::Secondary, BG_FOOTER);
             }
             apply_form_font(hwnd);
             form_layout(hwnd);
             return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let target = unsafe { BeginPaint(hwnd, &mut paint) };
+            if !target.is_null() {
+                let rect = client_rect(hwnd);
+                let width = rect.right;
+                let height = rect.bottom;
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let edit_focused = unsafe { GetFocus() == item(hwnd, VALUE) };
+                if let Some(vis) = form_visuals(hwnd) {
+                    let mut vis = vis.borrow_mut();
+                    let input_rect = vis.input_rect;
+                    let footer_top = vis.footer_top;
+                    if let Some(_dc) = vis.buffer.begin(target, width, height) {
+                        let pixels = vis.buffer.pixels();
+                        fill_rect_px(
+                            pixels,
+                            width,
+                            height,
+                            RECT {
+                                left: 0,
+                                top: 0,
+                                right: width,
+                                bottom: footer_top.max(0),
+                            },
+                            BG_DIALOG,
+                        );
+                        fill_rect_px(
+                            pixels,
+                            width,
+                            height,
+                            RECT {
+                                left: 0,
+                                top: (footer_top - 1).max(0),
+                                right: width,
+                                bottom: footer_top.max(0),
+                            },
+                            BORDER_SUBTLE,
+                        );
+                        fill_rect_px(
+                            pixels,
+                            width,
+                            height,
+                            RECT {
+                                left: 0,
+                                top: footer_top.max(0),
+                                right: width,
+                                bottom: height,
+                            },
+                            BG_FOOTER,
+                        );
+                        if input_rect.right > input_rect.left && input_rect.bottom > input_rect.top {
+                            let (border_color, border_w) = if edit_focused {
+                                (SEARCH_FOCUS, 1.5)
+                            } else {
+                                (SEARCH_BORDER, 1.0)
+                            };
+                            fill_round_rect_px(
+                                pixels,
+                                width,
+                                height,
+                                None,
+                                input_rect,
+                                scale(5, dpi) as f32,
+                                SEARCH_BG,
+                                Some((border_color, border_w)),
+                            );
+                        }
+                        vis.buffer.end(target, width, height);
+                    }
+                }
+                unsafe {
+                    EndPaint(hwnd, &paint);
+                }
+            }
+            return 0;
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = wp as HDC;
+            unsafe {
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, TEXT_PRIMARY);
+                SetBkColor(dc, BG_DIALOG);
+            }
+            if let Some(vis) = form_visuals(hwnd) {
+                return vis.borrow_mut().brushes.brush(BG_DIALOG) as LRESULT;
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = wp as HDC;
+            unsafe {
+                SetTextColor(dc, TEXT_PRIMARY);
+                SetBkColor(dc, SEARCH_BG);
+            }
+            if let Some(vis) = form_visuals(hwnd) {
+                return vis.borrow_mut().brushes.brush(SEARCH_BG) as LRESULT;
+            }
         }
         WM_COMMAND => {
             if let Some(state) = form_state(hwnd) {
@@ -3917,7 +4585,18 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DPICHANGED => {
             dpi_change(hwnd, lp);
             form_layout(hwnd);
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
             return 0;
+        }
+        WM_NCDESTROY => {
+            let ptr = unsafe { RemovePropW(hwnd, FORM_VISUALS_PROP) } as *mut RefCell<FormVisuals>;
+            if !ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(ptr));
+                }
+            }
         }
         _ => (),
     }
@@ -3950,73 +4629,630 @@ fn form_layout(hwnd: HWND) {
     let s = |value| scale(value, dpi);
     let rect = client_rect(hwnd);
     let settings = !item(hwnd, BROWSE).is_null();
-    move_control(hwnd, LABEL, s(12), s(12), rect.right - s(24), s(18));
+    let pad_x = s(20);
+    let top = s(18);
+    let footer_h = s(56);
+    let footer_top = (rect.bottom - footer_h).max(0);
+    let btn_w = s(84);
+    let btn_h = s(32);
+    let input_h = s(32);
+    let input_top = top + s(26);
+    let input_right = if settings {
+        rect.right - pad_x - btn_w - s(8)
+    } else {
+        rect.right - pad_x
+    };
+    let input_rect = RECT {
+        left: pad_x,
+        top: input_top,
+        right: input_right.max(pad_x + s(60)),
+        bottom: input_top + input_h,
+    };
+
+    if let Some(vis) = form_visuals(hwnd) {
+        let mut vis = vis.borrow_mut();
+        vis.input_rect = input_rect;
+        vis.footer_top = footer_top;
+    }
+
+    move_control(hwnd, LABEL, pad_x, top, rect.right - pad_x * 2, s(20));
     move_control(
         hwnd,
         VALUE,
-        s(12),
-        s(34),
-        rect.right - s(if settings { 108 } else { 24 }),
-        s(24),
+        input_rect.left + s(10),
+        input_rect.top + s(7),
+        input_rect.right - input_rect.left - s(20),
+        s(18),
     );
     if settings {
-        move_control(hwnd, BROWSE, rect.right - s(89), s(34), s(77), s(24));
-        move_control(hwnd, CHECK, s(12), s(65), rect.right - s(24), s(23));
-        move_control(hwnd, TASKBAR_CHECK, s(12), s(91), rect.right - s(24), s(23));
+        move_control(
+            hwnd,
+            BROWSE,
+            rect.right - pad_x - btn_w,
+            input_rect.top,
+            btn_w,
+            input_h,
+        );
+        move_control(
+            hwnd,
+            CHECK,
+            pad_x,
+            input_rect.bottom + s(16),
+            rect.right - pad_x * 2,
+            s(26),
+        );
+        move_control(
+            hwnd,
+            TASKBAR_CHECK,
+            pad_x,
+            input_rect.bottom + s(46),
+            rect.right - pad_x * 2,
+            s(26),
+        );
     }
+    let btn_y = footer_top + (footer_h - btn_h) / 2;
     move_control(
         hwnd,
         IDOK as u16,
-        rect.right - s(168),
-        rect.bottom - s(35),
-        s(74),
-        s(25),
+        rect.right - pad_x - btn_w * 2 - s(8),
+        btn_y,
+        btn_w,
+        btn_h,
     );
     move_control(
         hwnd,
         IDCANCEL as u16,
-        rect.right - s(86),
-        rect.bottom - s(35),
-        s(74),
-        s(25),
+        rect.right - pad_x - btn_w,
+        btn_y,
+        btn_w,
+        btn_h,
     );
 }
 
-fn browse(owner: HWND, initial: &Path, label: &str) -> Option<PathBuf> {
-    unsafe extern "system" fn initialize(hwnd: HWND, msg: u32, _: LPARAM, initial: LPARAM) -> i32 {
-        if msg == BFFM_INITIALIZED {
-            unsafe {
-                SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, initial);
+struct PromptDialog {
+    message: String,
+    detail: Option<String>,
+    confirm_label: Option<String>,
+    destructive: bool,
+    glyph: char,
+    glyph_color: u32,
+    confirmed: bool,
+    done: bool,
+    buffer: BackBuffer,
+    fonts: ManagerFonts,
+    icons: Icons,
+}
+
+fn confirm_dialog(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    detail: Option<&str>,
+    confirm_label: &str,
+    destructive: bool,
+) -> bool {
+    run_prompt_dialog(
+        owner,
+        title,
+        message,
+        detail,
+        Some(confirm_label),
+        destructive,
+        if destructive { '\u{E74D}' } else { '\u{E7BA}' },
+        if destructive {
+            rgb(242, 118, 122)
+        } else {
+            rgb(246, 198, 92)
+        },
+    )
+}
+
+fn error(owner: HWND, err: impl std::fmt::Display) {
+    let text = err.to_string();
+    if owner.is_null() || unsafe { IsWindow(owner) } == 0 {
+        crate::win::error(owner, text);
+        return;
+    }
+    let _ = run_prompt_dialog(
+        owner,
+        "tackmd",
+        &text,
+        None,
+        None,
+        false,
+        '\u{EA39}',
+        rgb(242, 118, 122),
+    );
+}
+
+fn run_prompt_dialog(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    detail: Option<&str>,
+    confirm_label: Option<&str>,
+    destructive: bool,
+    glyph: char,
+    glyph_color: u32,
+) -> bool {
+    enable_dark_menus();
+    let client_w = 420;
+    let extra_lines = (message.len() / 46) as i32;
+    let client_h = (if detail.is_some() { 164 } else { 142 } + extra_lines * 18).min(280);
+    let mut state = Box::new(RefCell::new(PromptDialog {
+        message: message.to_owned(),
+        detail: detail.map(str::to_owned),
+        confirm_label: confirm_label.map(str::to_owned),
+        destructive,
+        glyph,
+        glyph_color,
+        confirmed: false,
+        done: false,
+        buffer: BackBuffer::default(),
+        fonts: ManagerFonts::default(),
+        icons: Icons::default(),
+    }));
+    let hwnd = create_dialog_window(
+        PROMPT,
+        title,
+        owner,
+        client_w,
+        client_h,
+        (&mut *state as *mut RefCell<PromptDialog>).cast(),
+    );
+    if hwnd.is_null() {
+        crate::win::error(owner, message);
+        return false;
+    }
+    unsafe {
+        EnableWindow(owner, 0);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        let focus_id = if confirm_label.is_some() && destructive {
+            IDCANCEL as u16
+        } else if confirm_label.is_some() {
+            IDYES as u16
+        } else {
+            IDOK as u16
+        };
+        let focus_ctrl = item(hwnd, focus_id);
+        if !focus_ctrl.is_null() {
+            SetFocus(focus_ctrl);
+        }
+        let mut msg = MSG::default();
+        while !state.borrow().done {
+            let code = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if code <= 0 {
+                if code == 0 {
+                    PostQuitMessage(msg.wParam as i32);
+                }
+                break;
+            }
+            if msg.message == WM_KEYDOWN && msg.wParam as u16 == 27 {
+                SendMessageW(hwnd, WM_COMMAND, IDCANCEL as WPARAM, 0);
+                continue;
+            }
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
-        0
+        EnableWindow(owner, 1);
+        DestroyWindow(hwnd);
+        if IsWindow(owner) != 0 && IsWindowVisible(owner) != 0 {
+            SetForegroundWindow(owner);
+        }
     }
-    let initial = wide(initial);
-    let label = wide(label);
-    let setup = BROWSEINFOW {
-        hwndOwner: owner,
-        lpszTitle: label.as_ptr(),
-        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-        lpfn: Some(initialize),
-        lParam: initial.as_ptr() as LPARAM,
-        ..Default::default()
+    let confirmed = state.borrow().confirmed;
+    confirmed
+}
+
+fn prompt_state(hwnd: HWND) -> Option<&'static RefCell<PromptDialog>> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<PromptDialog>;
+    unsafe { ptr.as_ref() }
+}
+
+fn prompt_layout(hwnd: HWND) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let s = |v| scale(v, dpi);
+    let rect = client_rect(hwnd);
+    let pad_x = s(20);
+    let footer_h = s(56);
+    let footer_top = (rect.bottom - footer_h).max(0);
+    let btn_w = s(88);
+    let btn_h = s(32);
+    let btn_y = footer_top + (footer_h - btn_h) / 2;
+
+    if !item(hwnd, IDYES as u16).is_null() {
+        move_control(
+            hwnd,
+            IDYES as u16,
+            rect.right - pad_x - btn_w * 2 - s(8),
+            btn_y,
+            btn_w,
+            btn_h,
+        );
+        move_control(
+            hwnd,
+            IDCANCEL as u16,
+            rect.right - pad_x - btn_w,
+            btn_y,
+            btn_w,
+            btn_h,
+        );
+    } else {
+        move_control(
+            hwnd,
+            IDOK as u16,
+            rect.right - pad_x - btn_w,
+            btn_y,
+            btn_w,
+            btn_h,
+        );
+    }
+}
+
+unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCCREATE => {
+            let params = unsafe { (*(lp as *const CREATESTRUCTW)).lpCreateParams };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, params as isize);
+            }
+            return 1;
+        }
+        WM_CREATE => {
+            if let Some(state) = prompt_state(hwnd) {
+                let state = state.borrow();
+                if let Some(confirm_label) = &state.confirm_label {
+                    let yes_btn = button(
+                        hwnd,
+                        confirm_label,
+                        IDYES as u16,
+                        if state.destructive {
+                            0
+                        } else {
+                            BS_DEFPUSHBUTTON as u32
+                        },
+                    );
+                    let cancel_btn = button(
+                        hwnd,
+                        "Cancel",
+                        IDCANCEL as u16,
+                        if state.destructive {
+                            BS_DEFPUSHBUTTON as u32
+                        } else {
+                            0
+                        },
+                    );
+                    subclass_button(
+                        yes_btn,
+                        if state.destructive {
+                            ButtonTone::Danger
+                        } else {
+                            ButtonTone::Primary
+                        },
+                        BG_FOOTER,
+                    );
+                    subclass_button(cancel_btn, ButtonTone::Secondary, BG_FOOTER);
+                } else {
+                    let ok_btn = button(hwnd, "OK", IDOK as u16, BS_DEFPUSHBUTTON as u32);
+                    subclass_button(ok_btn, ButtonTone::Primary, BG_FOOTER);
+                }
+            }
+            prompt_layout(hwnd);
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let target = unsafe { BeginPaint(hwnd, &mut paint) };
+            if !target.is_null() {
+                if let Some(state) = prompt_state(hwnd) {
+                    let mut state = state.borrow_mut();
+                    render_prompt_dialog(&mut state, target, hwnd);
+                }
+                unsafe {
+                    EndPaint(hwnd, &paint);
+                }
+            }
+            return 0;
+        }
+        WM_COMMAND => {
+            if let Some(state) = prompt_state(hwnd) {
+                let id = wp as u16;
+                if id == IDYES as u16 || id == IDOK as u16 {
+                    let mut state = state.borrow_mut();
+                    state.confirmed = true;
+                    state.done = true;
+                } else if id == IDCANCEL as u16 {
+                    state.borrow_mut().done = true;
+                }
+            }
+            return 0;
+        }
+        WM_CLOSE => {
+            if let Some(state) = prompt_state(hwnd) {
+                state.borrow_mut().done = true;
+            }
+            return 0;
+        }
+        WM_DPICHANGED => {
+            dpi_change(hwnd, lp);
+            prompt_layout(hwnd);
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return 0;
+        }
+        _ => (),
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn render_prompt_dialog(state: &mut PromptDialog, target: HDC, hwnd: HWND) {
+    let rect = client_rect(hwnd);
+    let width = rect.right;
+    let height = rect.bottom;
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let s = |v| scale(v, dpi);
+    state.fonts.ensure(dpi);
+    let Some(dc) = state.buffer.begin(target, width, height) else {
+        return;
     };
+    let footer_h = s(56);
+    let footer_top = (height - footer_h).max(0);
+    {
+        let pixels = state.buffer.pixels();
+        fill_rect_px(
+            pixels,
+            width,
+            height,
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: footer_top,
+            },
+            BG_DIALOG,
+        );
+        fill_rect_px(
+            pixels,
+            width,
+            height,
+            RECT {
+                left: 0,
+                top: (footer_top - 1).max(0),
+                right: width,
+                bottom: footer_top,
+            },
+            BORDER_SUBTLE,
+        );
+        fill_rect_px(
+            pixels,
+            width,
+            height,
+            RECT {
+                left: 0,
+                top: footer_top,
+                right: width,
+                bottom: height,
+            },
+            BG_FOOTER,
+        );
+        let badge_rect = RECT {
+            left: s(20),
+            top: s(20),
+            right: s(56),
+            bottom: s(56),
+        };
+        fill_round_rect_px(
+            pixels,
+            width,
+            height,
+            None,
+            badge_rect,
+            s(8) as f32,
+            mix_color(BG_DIALOG, state.glyph_color, 28),
+            None,
+        );
+    }
+
+    let saved = unsafe { SaveDC(dc) };
     unsafe {
-        let result = SHBrowseForFolderW(&setup);
-        if result.is_null() {
+        SetBkMode(dc, TRANSPARENT as i32);
+    }
+    let badge_rect = RECT {
+        left: s(20),
+        top: s(20),
+        right: s(56),
+        bottom: s(56),
+    };
+    state
+        .icons
+        .draw(dc, state.glyph, badge_rect, 18, dpi, state.glyph_color);
+
+    let text_left = s(70);
+    let text_right = (width - s(20)).max(text_left + s(40));
+    let msg_bottom = if state.detail.is_some() {
+        s(62)
+    } else {
+        footer_top - s(14)
+    };
+    draw_text(
+        dc,
+        state.fonts.ui_semibold,
+        &state.message,
+        RECT {
+            left: text_left,
+            top: s(20),
+            right: text_right,
+            bottom: msg_bottom,
+        },
+        TEXT_PRIMARY,
+        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if let Some(detail) = &state.detail {
+        draw_text(
+            dc,
+            state.fonts.small,
+            detail,
+            RECT {
+                left: text_left,
+                top: s(64),
+                right: text_right,
+                bottom: footer_top - s(10),
+            },
+            TEXT_MUTED,
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+    unsafe {
+        RestoreDC(dc, saved);
+    }
+    state.buffer.end(target, width, height);
+}
+
+#[repr(C)]
+struct UnknownVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct FileDialogVtbl {
+    base: UnknownVtbl,
+    show: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
+    set_file_types: *const c_void,
+    set_file_type_index: *const c_void,
+    get_file_type_index: *const c_void,
+    advise: *const c_void,
+    unadvise: *const c_void,
+    set_options: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    set_default_folder: *const c_void,
+    set_folder: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    get_folder: *const c_void,
+    get_current_selection: *const c_void,
+    set_file_name: *const c_void,
+    get_file_name: *const c_void,
+    set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+    set_ok_button_label: *const c_void,
+    set_file_name_label: *const c_void,
+    get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct ShellItemVtbl {
+    base: UnknownVtbl,
+    bind_to_handler: *const c_void,
+    get_parent: *const c_void,
+    get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> HRESULT,
+}
+
+struct ComPtr(*mut c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let vtbl = *(self.0 as *const *const UnknownVtbl);
+                ((*vtbl).release)(self.0);
+            }
+        }
+    }
+}
+
+struct ComScope(bool);
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+const IID_IFILEOPENDIALOG: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
+const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+
+fn browse(owner: HWND, initial: &Path, label: &str) -> Option<PathBuf> {
+    unsafe {
+        let init_hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let _com = ComScope(init_hr == S_OK || init_hr == S_FALSE);
+
+        let mut raw_dialog: *mut c_void = null_mut();
+        if CoCreateInstance(
+            &FileOpenDialog,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILEOPENDIALOG,
+            &mut raw_dialog,
+        ) < 0
+            || raw_dialog.is_null()
+        {
             return None;
         }
-        let mut path = vec![0; 32768];
-        let ok = SHGetPathFromIDListEx(result, path.as_mut_ptr(), path.len() as u32, 0);
-        CoTaskMemFree(result.cast());
-        if ok == 0 {
+        let dialog = ComPtr(raw_dialog);
+        let vtbl = *(dialog.0 as *const *const FileDialogVtbl);
+
+        let mut opts = 0u32;
+        let _ = ((*vtbl).get_options)(dialog.0, &mut opts);
+        let _ = ((*vtbl).set_options)(
+            dialog.0,
+            opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+        );
+
+        let title = wide(label);
+        let _ = ((*vtbl).set_title)(dialog.0, title.as_ptr());
+
+        let seed = if initial.is_dir() {
+            Some(initial)
+        } else {
+            initial.parent().filter(|p| p.is_dir())
+        };
+        if let Some(dir) = seed {
+            let dir_w = wide(dir);
+            let mut raw_folder: *mut c_void = null_mut();
+            if SHCreateItemFromParsingName(dir_w.as_ptr(), null_mut(), &IID_ISHELLITEM, &mut raw_folder)
+                >= 0
+                && !raw_folder.is_null()
+            {
+                let folder = ComPtr(raw_folder);
+                let _ = ((*vtbl).set_folder)(dialog.0, folder.0);
+            }
+        }
+
+        if ((*vtbl).show)(dialog.0, owner) < 0 {
             return None;
         }
-        let len = path
-            .iter()
-            .position(|&value| value == 0)
-            .unwrap_or(path.len());
-        Some(PathBuf::from(OsString::from_wide(&path[..len])))
+
+        let mut raw_item: *mut c_void = null_mut();
+        if ((*vtbl).get_result)(dialog.0, &mut raw_item) < 0 || raw_item.is_null() {
+            return None;
+        }
+        let item = ComPtr(raw_item);
+        let item_vtbl = *(item.0 as *const *const ShellItemVtbl);
+
+        let mut raw_path: *mut u16 = null_mut();
+        if ((*item_vtbl).get_display_name)(item.0, SIGDN_FILESYSPATH, &mut raw_path) < 0
+            || raw_path.is_null()
+        {
+            return None;
+        }
+        let mut len = 0usize;
+        while *raw_path.add(len) != 0 {
+            len += 1;
+        }
+        let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(
+            raw_path, len,
+        )));
+        CoTaskMemFree(raw_path.cast());
+        Some(path)
     }
 }
 
@@ -4255,6 +5491,82 @@ mod tests {
 
             DestroyWindow(hwnd);
             UnregisterClassW(class, hinstance);
+        }
+    }
+
+    #[test]
+    fn modern_dialogs_layout_and_paint_smoke() {
+        register().ok();
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+
+        let mut form_state_box = Box::new(RefCell::new(Form {
+            initial: "C:\\Notes".to_owned(),
+            label: "Note storage location".to_owned(),
+            options: Some(SettingsOptions {
+                resistant: true,
+                normal_taskbar: true,
+            }),
+            result: None,
+            done: false,
+        }));
+        let form_hwnd = create_dialog_window(
+            FORM,
+            "tackmd settings",
+            null_mut(),
+            540,
+            224,
+            (&mut *form_state_box as *mut RefCell<Form>).cast(),
+        );
+        assert!(!form_hwnd.is_null());
+        let vis = form_visuals(form_hwnd).expect("form visuals should exist");
+        {
+            let vis = vis.borrow();
+            assert!(vis.input_rect.right > vis.input_rect.left);
+            assert!(vis.footer_top > vis.input_rect.bottom);
+        }
+        unsafe {
+            InvalidateRect(form_hwnd, null(), 0);
+            UpdateWindow(form_hwnd);
+            let mut child_hwnd = GetWindow(form_hwnd, GW_CHILD);
+            while !child_hwnd.is_null() {
+                InvalidateRect(child_hwnd, null(), 0);
+                UpdateWindow(child_hwnd);
+                child_hwnd = GetWindow(child_hwnd, GW_HWNDNEXT);
+            }
+            DestroyWindow(form_hwnd);
+        }
+
+        let mut prompt_state_box = Box::new(RefCell::new(PromptDialog {
+            message: "Delete 'Test note.md'?".to_owned(),
+            detail: Some("This permanently removes the file from disk.".to_owned()),
+            confirm_label: Some("Delete".to_owned()),
+            destructive: true,
+            glyph: '\u{E74D}',
+            glyph_color: rgb(242, 118, 122),
+            confirmed: false,
+            done: false,
+            buffer: BackBuffer::default(),
+            fonts: ManagerFonts::default(),
+            icons: Icons::default(),
+        }));
+        let prompt_hwnd = create_dialog_window(
+            PROMPT,
+            "Delete note",
+            null_mut(),
+            420,
+            164,
+            (&mut *prompt_state_box as *mut RefCell<PromptDialog>).cast(),
+        );
+        assert!(!prompt_hwnd.is_null());
+        unsafe {
+            assert_ne!(item(prompt_hwnd, IDYES as u16), null_mut());
+            assert_ne!(item(prompt_hwnd, IDCANCEL as u16), null_mut());
+            InvalidateRect(prompt_hwnd, null(), 0);
+            UpdateWindow(prompt_hwnd);
+            DestroyWindow(prompt_hwnd);
+            let _ = UnregisterClassW(MANAGER, hinstance);
+            let _ = UnregisterClassW(FORM, hinstance);
+            let _ = UnregisterClassW(PROMPT, hinstance);
         }
     }
 }
