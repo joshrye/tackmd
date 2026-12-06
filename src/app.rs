@@ -1,0 +1,2409 @@
+use crate::{
+    editor::{self, *},
+    images::{self, Images},
+    manager,
+    storage::{self, Mode, State, Store, Watcher},
+    win::*,
+};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    time::{Duration, Instant},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{Com::*, LibraryLoader::*, ProcessStatus::*, Threading::*},
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    w,
+};
+
+const NOTE_CLASS: *const u16 = w!("tackmd.Note");
+const CONTROL_CLASS: *const u16 = w!("tackmd.Controller");
+const TRAY: u32 = WM_APP + 1;
+const CLOSE_NOTE: u32 = WM_APP + 2;
+const STATE_DIRTY: u32 = WM_APP + 3;
+const CONTEXT: u32 = WM_APP + 4;
+const SHOW_MODE: u32 = WM_APP + 5;
+const SAVE_NOW: u32 = WM_APP + 6;
+const BENCH_COMMAND: u32 = WM_APP + 7;
+const BENCH_RESULT: u32 = WM_APP + 8;
+const FOREGROUND_CHANGED: u32 = WM_APP + 9;
+const OPEN_MANAGER: u32 = WM_APP + 10;
+const SAVE_TIMER: usize = 1;
+const IDLE_TIMER: usize = 2;
+const WATCH_TIMER: usize = 3;
+const BENCH_TIMER: usize = 4;
+const EXIT_RETRY_TIMER: usize = 5;
+const DESKTOP_TIMER: usize = 6;
+const HOTKEY: i32 = 1;
+const MENU_NEW: u32 = 10;
+const MENU_MANAGER: u32 = 11;
+const MENU_ALL: u32 = 12;
+const MENU_SETTINGS: u32 = 13;
+const MENU_EXIT: u32 = 14;
+const NIN_KEY_SELECT: u32 = NIN_SELECT + 1;
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static GDI: RefCell<Gdi> = RefCell::new(Gdi::default());
+}
+
+pub fn with_app<T>(action: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|cell| Some(action(cell.try_borrow_mut().ok()?.as_mut()?)))
+}
+
+#[derive(Default)]
+struct Gdi {
+    fonts: Fonts,
+    brushes: Brushes,
+    images: Images,
+    layout: Layout,
+    scratch: Scratch,
+}
+
+#[derive(Default)]
+struct Scratch {
+    dc: HDC,
+    bitmap: HBITMAP,
+    width: i32,
+    height: i32,
+    last: Option<Instant>,
+}
+impl Scratch {
+    fn begin(&mut self, target: HDC, rect: RECT) -> Option<(HDC, HGDIOBJ)> {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) * 4 > 600 * 1024 {
+            return None;
+        }
+        unsafe {
+            if self.dc.is_null() {
+                self.dc = CreateCompatibleDC(target);
+            }
+            if self.dc.is_null() {
+                return None;
+            }
+            if self.bitmap.is_null() || self.width != width || self.height != height {
+                if !self.bitmap.is_null() {
+                    DeleteObject(self.bitmap);
+                }
+                self.bitmap = CreateCompatibleBitmap(target, width, height);
+                self.width = width;
+                self.height = height;
+            }
+            if self.bitmap.is_null() {
+                return None;
+            }
+            let previous = SelectObject(self.dc, self.bitmap);
+            SetViewportOrgEx(self.dc, -rect.left, -rect.top, null_mut());
+            self.last = Some(Instant::now());
+            Some((self.dc, previous))
+        }
+    }
+    fn end(&mut self, target: HDC, rect: RECT, previous: HGDIOBJ) {
+        unsafe {
+            BitBlt(
+                target,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                self.dc,
+                rect.left,
+                rect.top,
+                SRCCOPY,
+            );
+            SetViewportOrgEx(self.dc, 0, 0, null_mut());
+            SelectObject(self.dc, previous);
+        }
+    }
+    fn idle(&mut self) {
+        if self
+            .last
+            .is_some_and(|last| last.elapsed() >= Duration::from_millis(600))
+        {
+            *self = Self::default();
+        }
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+struct Note {
+    controller: HWND,
+    path: PathBuf,
+    title: String,
+    state: State,
+    editor: Editor,
+    dpi: u32,
+    focused: bool,
+    desktop: HWND,
+    resistant: bool,
+    pending_mode: bool,
+    over_desktop: bool,
+    dirty: bool,
+    disk_stamp: Option<(std::time::SystemTime, u64)>,
+}
+
+impl Note {
+    fn protected(&self) -> bool {
+        self.state.mode != Mode::Normal || self.resistant
+    }
+    fn title_height(&self) -> i32 {
+        scale(31, self.dpi)
+    }
+    fn disk_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
+        let meta = fs::metadata(&self.path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+    fn queue_save(&mut self, hwnd: HWND) {
+        self.dirty = true;
+        unsafe {
+            SetTimer(hwnd, SAVE_TIMER, 400, None);
+        }
+    }
+    fn save(&mut self, hwnd: HWND) -> io::Result<()> {
+        unsafe {
+            KillTimer(hwnd, SAVE_TIMER);
+        }
+        if !self.dirty {
+            return Ok(());
+        }
+        let stamp = self.disk_stamp();
+        if self.disk_stamp != stamp {
+            let current = fs::read_to_string(&self.path);
+            if !matches!(&current, Ok(text) if text == self.editor.disk_text().as_ref()) {
+                let text = self.editor.disk_text();
+                let parent = self.path.parent().unwrap();
+                let conflict_id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let backup = parent.join(format!("{} (local edits {conflict_id}).md", self.title));
+                storage::atomic_write(&backup, text.as_bytes())?;
+                if let Ok(current) = current {
+                    self.editor.load(current);
+                }
+                self.dirty = false;
+                self.disk_stamp = stamp;
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return Ok(());
+            }
+        }
+        storage::atomic_write(&self.path, self.editor.disk_text().as_bytes())?;
+        self.disk_stamp = self.disk_stamp();
+        self.dirty = false;
+        Ok(())
+    }
+    fn reload(&mut self, hwnd: HWND) {
+        if self.dirty {
+            return;
+        }
+        let stamp = self.disk_stamp();
+        if stamp == self.disk_stamp {
+            return;
+        }
+        if let Ok(text) = fs::read_to_string(&self.path) {
+            if text != self.editor.disk_text() {
+                self.editor.load(text);
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            self.disk_stamp = stamp;
+        }
+    }
+}
+
+fn with_note<T>(hwnd: HWND, action: impl FnOnce(&mut Note) -> T) -> Option<T> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Note>;
+    if ptr.is_null() {
+        return None;
+    }
+    let mut note = unsafe { &*ptr }.try_borrow_mut().ok()?;
+    Some(action(&mut note))
+}
+
+pub struct App {
+    pub controller: HWND,
+    pub store: Store,
+    pub manager: HWND,
+    notes: BTreeMap<PathBuf, HWND>,
+    watcher: Option<Watcher>,
+    taskbar_created: u32,
+    state_dirty: bool,
+    benchmark: Option<Benchmark>,
+    exit_pending: bool,
+    foreground_hook: HWINEVENTHOOK,
+    desktop_focused: bool,
+}
+
+struct Benchmark {
+    directory: PathBuf,
+    kind: BenchmarkKind,
+    duration: u32,
+    result: PathBuf,
+}
+
+pub fn run() {
+    unsafe {
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    }
+    if let Err(error_message) = start() {
+        error(null_mut(), error_message);
+    }
+    GDI.with(|cell| *cell.borrow_mut() = Gdi::default());
+    unsafe {
+        CoUninitialize();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BenchmarkKind {
+    Blank,
+    Populated,
+    Images,
+}
+
+fn registration(class: *const u16, procedure: WNDPROC, style: u32) -> io::Result<()> {
+    unsafe {
+        let spec = WNDCLASSW {
+            style,
+            lpfnWndProc: procedure,
+            hInstance: GetModuleHandleW(null()),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        if RegisterClassW(&spec) == 0 {
+            return Err(last_error());
+        }
+    }
+    Ok(())
+}
+
+fn start() -> io::Result<()> {
+    registration(CONTROL_CLASS, Some(controller_proc), 0)?;
+    registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS)?;
+    manager::register()?;
+    let benchmark = match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|arg| arg.to_str())
+    {
+        Some("--memory-blank" | "--memory-populated" | "--memory-images") => {
+            let args: Vec<_> = std::env::args_os().collect();
+            let result = args
+                .get(2)
+                .map(PathBuf::from)
+                .ok_or_else(|| io::Error::other("Supply a memory report path."))?;
+            let directory =
+                std::env::temp_dir().join(format!("tackmd-memory-{}", std::process::id()));
+            fs::create_dir(&directory)?;
+            Some(Benchmark {
+                directory,
+                kind: match args[1].to_str() {
+                    Some("--memory-blank") => BenchmarkKind::Blank,
+                    Some("--memory-images") => BenchmarkKind::Images,
+                    _ => BenchmarkKind::Populated,
+                },
+                duration: args
+                    .get(3)
+                    .and_then(|arg| arg.to_str())
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(3500),
+                result,
+            })
+        }
+        _ => None,
+    };
+    let _instance = if benchmark.is_none() {
+        let Some(instance) = single_instance()? else {
+            return Ok(());
+        };
+        Some(instance)
+    } else {
+        None
+    };
+    let store = if let Some(bench) = &benchmark {
+        Store::temporary(bench.directory.clone())
+    } else {
+        Store::open()?
+    };
+    let controller = unsafe {
+        CreateWindowExW(
+            0,
+            CONTROL_CLASS,
+            w!("tackmd"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    };
+    if controller.is_null() {
+        return Err(last_error());
+    }
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let watcher = Watcher::new(&store.root).ok();
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(App {
+            controller,
+            store,
+            notes: BTreeMap::new(),
+            watcher,
+            manager: null_mut(),
+            taskbar_created,
+            state_dirty: false,
+            benchmark,
+            exit_pending: false,
+            foreground_hook: null_mut(),
+            desktop_focused: false,
+        })
+    });
+    let initialized = with_app(|app| app.initialize()).unwrap();
+    if initialized.is_ok() {
+        message_loop();
+    }
+    APP.with(|cell| {
+        if let Some(mut app) = cell.borrow_mut().take() {
+            app.remove_tray();
+            if !app.foreground_hook.is_null() {
+                unsafe {
+                    UnhookWinEvent(app.foreground_hook);
+                }
+            }
+            let _ = app.close_all(true);
+            if let Some(bench) = &app.benchmark {
+                app.watcher = None;
+                let intended = std::env::temp_dir().canonicalize();
+                if let (Ok(intended), Ok(resolved)) = (intended, bench.directory.canonicalize())
+                    && resolved.parent() == Some(intended.as_path())
+                    && resolved.file_name() == bench.directory.file_name()
+                {
+                    let _ = fs::remove_dir_all(resolved);
+                }
+            }
+        }
+    });
+    unsafe {
+        DestroyWindow(controller);
+    }
+    initialized
+}
+
+struct Instance(HANDLE);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn single_instance() -> io::Result<Option<Instance>> {
+    unsafe {
+        let handle = CreateMutexW(null(), 0, w!("Local\\tackmd.Instance"));
+        let code = GetLastError();
+        if handle.is_null() {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        let instance = Instance(handle);
+        if code == ERROR_ALREADY_EXISTS {
+            let controller = FindWindowW(CONTROL_CLASS, null());
+            if !controller.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(controller, &mut pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(controller, OPEN_MANAGER, 0, 0);
+            }
+            return Ok(None);
+        }
+        Ok(Some(instance))
+    }
+}
+
+fn message_loop() {
+    let mut message = MSG::default();
+    loop {
+        let event = with_app(|app| app.watcher.as_ref().map(Watcher::event)).flatten();
+        let (count, handle) = event
+            .as_ref()
+            .map_or((0, null()), |event| (1, event as *const HANDLE));
+        let ready = unsafe {
+            MsgWaitForMultipleObjectsEx(count, handle, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if ready == WAIT_FAILED {
+            break;
+        }
+        if count == 1 && ready == WAIT_OBJECT_0 {
+            with_app(App::external_changes);
+        }
+        unsafe {
+            while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if message.message == WM_QUIT {
+                    return;
+                }
+                let manager = with_app(|app| app.manager).unwrap_or(null_mut());
+                if manager.is_null() || IsDialogMessageW(manager, &message) == 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+}
+
+impl App {
+    fn initialize(&mut self) -> io::Result<()> {
+        self.add_tray();
+        self.foreground_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(foreground_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if let Some((kind, duration)) = self
+            .benchmark
+            .as_ref()
+            .map(|bench| (bench.kind, bench.duration))
+        {
+            for index in 0..20 {
+                let path = PathBuf::from(format!("Note {:02}.md", index + 1));
+                let mut text = if kind == BenchmarkKind::Blank {
+                    String::new()
+                } else {
+                    benchmark_text(index)
+                };
+                if kind == BenchmarkKind::Images && index < 15 {
+                    let asset = format!("sample-{index}.bmp");
+                    benchmark_image(&self.store.root.join(&asset), index as u8)?;
+                    text.insert_str(0, &format!("![Sample]({asset})\n\n"));
+                }
+                fs::write(self.store.root.join(&path), text)?;
+                self.show_note(&path, false)?;
+            }
+            unsafe {
+                SetTimer(self.controller, BENCH_TIMER, duration, None);
+            }
+        } else {
+            unsafe {
+                RegisterHotKey(
+                    self.controller,
+                    HOTKEY,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    u32::from(b'N'),
+                );
+            }
+            self.restore_notes();
+        }
+        if self.watcher.is_none() {
+            unsafe {
+                SetTimer(self.controller, WATCH_TIMER, 2000, None);
+            }
+        }
+        unsafe {
+            SetTimer(self.controller, IDLE_TIMER, 1000, None);
+        }
+        Ok(())
+    }
+
+    fn restore_notes(&mut self) {
+        let restore = self
+            .store
+            .states
+            .iter()
+            .filter(|(_, state)| state.visible)
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        for path in restore {
+            if let Err(err) = self.show_note(&path, false)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                error(self.controller, err);
+            }
+        }
+    }
+
+    pub fn show_note(&mut self, relative: &Path, activate: bool) -> io::Result<()> {
+        if let Some(&hwnd) = self.notes.get(relative) {
+            if activate {
+                unsafe {
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            return Ok(());
+        }
+        if !storage::safe_relative(relative) || !storage::is_note(relative) {
+            return Err(io::Error::other(
+                "Choose a Markdown file in the notes folder.",
+            ));
+        }
+        let path = self.store.root.join(relative);
+        let file = fs::File::open(&path)?;
+        let disk_stamp = file
+            .metadata()
+            .ok()
+            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        use std::io::Read;
+        let mut text = String::new();
+        (&file)
+            .take(u32::MAX as u64 + 1)
+            .read_to_string(&mut text)?;
+        if text.len() > u32::MAX as usize {
+            return Err(io::Error::other("This Markdown file is too large."));
+        }
+        let title = relative
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let caption = wide(&title);
+        let mut state = self.store.states.get(relative).copied().unwrap_or_default();
+        let dpi = unsafe { GetDpiForSystem() }.max(96);
+        if state.x == i32::MIN || !on_monitor(state) {
+            let work = work_area();
+            let index = self.notes.len() as i32;
+            let cols = ((work.right - work.left) / scale(108, dpi)).max(1);
+            state.x = work.left + scale(25 + (index % cols) * 108, dpi);
+            state.y = work.top + scale(34 + (index / cols) * 105, dpi);
+            state.w = scale(300, dpi);
+            state.h = scale(240, dpi);
+            state.x = state.x.min((work.right - state.w).max(work.left));
+            state.y = state.y.min((work.bottom - state.h).max(work.top));
+        }
+        state.visible = true;
+        let note = Note {
+            controller: self.controller,
+            path,
+            title,
+            state,
+            editor: Editor::new(text),
+            dpi,
+            focused: false,
+            desktop: null_mut(),
+            resistant: self.store.resistant,
+            pending_mode: true,
+            over_desktop: self.desktop_focused
+                && (state.mode == Mode::Desktop
+                    || state.mode == Mode::Normal && self.store.resistant),
+            dirty: false,
+            disk_stamp,
+        };
+        let note = Box::into_raw(Box::new(RefCell::new(note)));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                extended_style(state.mode, self.store.resistant),
+                NOTE_CLASS,
+                caption.as_ptr(),
+                WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
+                state.x,
+                state.y,
+                state.w,
+                state.h,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                note.cast(),
+            )
+        };
+        if hwnd.is_null() {
+            unsafe {
+                drop(Box::from_raw(note));
+            }
+            return Err(last_error());
+        }
+        unsafe {
+            SetWindowTextW(hwnd, caption.as_ptr());
+        }
+        self.notes.insert(relative.to_owned(), hwnd);
+        self.store.states.insert(relative.to_owned(), state);
+        with_note(hwnd, |note| {
+            note.dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            apply_mode(hwnd, note);
+            unsafe {
+                DragAcceptFiles(hwnd, 1);
+            }
+        });
+        unsafe {
+            ShowWindow(
+                hwnd,
+                if activate && state.mode != Mode::Desktop {
+                    SW_SHOW
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
+            if activate && state.mode != Mode::Desktop {
+                SetForegroundWindow(hwnd);
+            }
+        }
+        self.mark_state();
+        Ok(())
+    }
+
+    pub fn is_open(&self, relative: &Path) -> bool {
+        self.notes.contains_key(relative)
+    }
+
+    pub fn hide_note(&mut self, relative: &Path, keep_visible: bool) -> io::Result<()> {
+        let Some(&hwnd) = self.notes.get(relative) else {
+            return Ok(());
+        };
+        let state = with_note(hwnd, |note| {
+            note.save(hwnd)?;
+            capture(hwnd, note);
+            note.state.visible = keep_visible;
+            note.pending_mode = true;
+            Ok::<_, io::Error>(note.state)
+        })
+        .unwrap()?;
+        self.store.states.insert(relative.to_owned(), state);
+        self.notes.remove(relative);
+        destroy_note(hwnd);
+        GDI.with(|cell| cell.borrow_mut().images.hide(hwnd));
+        if self.notes.is_empty() {
+            GDI.with(|cell| cell.borrow_mut().images.invalidate());
+        }
+        self.mark_state();
+        manager::refresh_soon(self.manager);
+        Ok(())
+    }
+
+    fn close_all(&mut self, keep_visible: bool) -> io::Result<()> {
+        let paths: Vec<_> = self.notes.keys().cloned().collect();
+        for path in paths {
+            self.hide_note(&path, keep_visible)?;
+        }
+        Ok(())
+    }
+
+    fn mark_state(&mut self) {
+        if self.benchmark.is_some() {
+            return;
+        }
+        self.state_dirty = true;
+        unsafe {
+            SetTimer(self.controller, SAVE_TIMER, 400, None);
+        }
+    }
+
+    fn save_state(&mut self) -> io::Result<()> {
+        unsafe {
+            KillTimer(self.controller, SAVE_TIMER);
+        }
+        if !self.state_dirty {
+            return Ok(());
+        }
+        for (path, &hwnd) in &self.notes {
+            if let Some(state) = with_note(hwnd, |note| note.state) {
+                self.store.states.insert(path.clone(), state);
+            }
+        }
+        self.store.save_states()?;
+        self.state_dirty = false;
+        Ok(())
+    }
+
+    pub fn new_note(&mut self, folder: &Path, title: Option<&str>) -> io::Result<PathBuf> {
+        let mut path;
+        let title = title
+            .map(|name| storage::name(name.strip_suffix(".md").unwrap_or(name)))
+            .transpose()?;
+        for index in 1.. {
+            let filename = title.clone().unwrap_or_else(|| {
+                if index == 1 {
+                    "New note".to_owned()
+                } else {
+                    format!("New note {index}")
+                }
+            });
+            path = folder.join(format!("{filename}.md"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.store.root.join(&path))
+            {
+                Ok(_) => {
+                    self.show_note(&path, true)?;
+                    manager::refresh_soon(self.manager);
+                    return Ok(path);
+                }
+                Err(err) if title.is_none() && err.kind() == io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+
+    fn tray_icon(&self) -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.controller,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: TRAY,
+            hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+            ..Default::default()
+        };
+        let tip = wide("tackmd");
+        data.szTip[..tip.len()].copy_from_slice(&tip);
+        data
+    }
+
+    fn add_tray(&self) {
+        let mut data = self.tray_icon();
+        unsafe {
+            Shell_NotifyIconW(NIM_ADD, &data);
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, &data);
+        }
+    }
+
+    fn remove_tray(&self) {
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &self.tray_icon());
+        }
+    }
+
+    fn external_changes(&mut self) {
+        let Some(watcher) = self.watcher.as_mut() else {
+            return;
+        };
+        let paths = match watcher.changes() {
+            Ok(paths) => paths,
+            Err(_) => {
+                self.watcher = None;
+                unsafe {
+                    SetTimer(self.controller, WATCH_TIMER, 2000, None);
+                }
+                return;
+            }
+        };
+        let changed = |path: &Path| {
+            paths.as_ref().is_none_or(|paths| {
+                paths.iter().any(|item| {
+                    item.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+                        || path
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .starts_with(&format!("{}\\", item.to_string_lossy().to_lowercase()))
+                })
+            })
+        };
+        for (path, &hwnd) in &self.notes {
+            if changed(path) {
+                with_note(hwnd, |note| note.reload(hwnd));
+            }
+        }
+        let asset = |path: &Path| {
+            path.components()
+                .any(|component| component.as_os_str().eq_ignore_ascii_case(".assets"))
+                || images::is_image(path)
+        };
+        if paths
+            .as_ref()
+            .is_none_or(|paths| paths.iter().any(|path| asset(path)))
+        {
+            GDI.with(|cell| cell.borrow_mut().images.invalidate());
+            for &hwnd in self.notes.values() {
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+        }
+        if paths.as_ref().is_none_or(|paths| {
+            paths.iter().any(|path| {
+                !asset(path)
+                    && !path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(".tackmd-"))
+            })
+        }) {
+            manager::refresh_soon(self.manager);
+        }
+    }
+
+    fn set_all(&mut self) -> io::Result<()> {
+        if self.notes.is_empty() {
+            let mut folders = Vec::new();
+            let mut notes = Vec::new();
+            storage::scan(&self.store.root, Path::new(""), &mut folders, &mut notes)?;
+            for path in notes {
+                self.show_note(&path, false)?;
+            }
+        } else {
+            self.close_all(false)?;
+        }
+        Ok(())
+    }
+
+    pub fn configure(&mut self, root: PathBuf, resistant: bool) -> io::Result<()> {
+        if root != self.store.root {
+            // Flush the old root before associating any windows with the new one.
+            for &hwnd in self.notes.values() {
+                with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
+            }
+            self.save_state()?;
+            self.store.configure(root, resistant)?;
+            for hwnd in std::mem::take(&mut self.notes).into_values() {
+                destroy_note(hwnd);
+            }
+            GDI.with(|cell| cell.borrow_mut().images.invalidate());
+            self.watcher = Watcher::new(&self.store.root).ok();
+            if self.watcher.is_none() {
+                unsafe {
+                    SetTimer(self.controller, WATCH_TIMER, 2000, None);
+                }
+            }
+            self.restore_notes();
+            manager::refresh_soon(self.manager);
+        } else {
+            self.store.configure(root, resistant)?;
+            for &hwnd in self.notes.values() {
+                with_note(hwnd, |note| {
+                    note.resistant = resistant;
+                    apply_mode(hwnd, note);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rename(&mut self, old: &Path, new: &Path) -> io::Result<()> {
+        let source = self.store.root.join(old);
+        let target = self.store.root.join(new);
+        let affected: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|(path, _)| path.starts_with(old))
+            .map(|(path, &hwnd)| (path.clone(), hwnd))
+            .collect();
+        for (_, hwnd) in &affected {
+            with_note(*hwnd, |note| note.save(*hwnd)).unwrap()?;
+        }
+        let assets = if source.is_file() && old.parent() != new.parent() {
+            images::copy_assets(&source, &target)?
+        } else {
+            Vec::new()
+        };
+        let source = wide(&source);
+        let target = wide(&target);
+        if unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                source.as_ptr(),
+                target.as_ptr(),
+                0,
+            )
+        } == 0
+        {
+            let error = last_error();
+            for file in assets {
+                let _ = fs::remove_file(file);
+            }
+            return Err(error);
+        }
+        let stored: Vec<_> = self
+            .store
+            .states
+            .keys()
+            .filter(|path| path.starts_with(old))
+            .cloned()
+            .collect();
+        for path in stored {
+            let state = self.store.states.remove(&path).unwrap();
+            self.store.states.insert(remap(&path, old, new), state);
+        }
+        for (path, hwnd) in affected {
+            let next = remap(&path, old, new);
+            self.notes.remove(&path);
+            self.notes.insert(next.clone(), hwnd);
+            with_note(hwnd, |note| {
+                note.path = self.store.root.join(&next);
+                note.disk_stamp = note.disk_stamp();
+                note.title = next
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let title = wide(&note.title);
+                unsafe {
+                    SetWindowTextW(hwnd, title.as_ptr());
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            });
+        }
+        GDI.with(|cell| cell.borrow_mut().images.invalidate());
+        self.mark_state();
+        Ok(())
+    }
+
+    pub fn delete(&mut self, path: &Path) -> io::Result<()> {
+        let full_path = self.store.root.join(path);
+        if full_path.is_dir() {
+            return fs::remove_dir(full_path);
+        }
+        if let Some(&hwnd) = self.notes.get(path) {
+            with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
+        }
+        fs::remove_file(full_path)?;
+        if let Some(hwnd) = self.notes.remove(path) {
+            destroy_note(hwnd);
+        }
+        self.store.states.remove(path);
+        self.mark_state();
+        Ok(())
+    }
+}
+
+fn remap(path: &Path, old: &Path, new: &Path) -> PathBuf {
+    let tail = path.strip_prefix(old).unwrap();
+    if tail.as_os_str().is_empty() {
+        new.to_owned()
+    } else {
+        new.join(tail)
+    }
+}
+
+fn work_area() -> RECT {
+    let mut rect = RECT::default();
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0);
+    }
+    rect
+}
+
+fn on_monitor(state: State) -> bool {
+    let rect = RECT {
+        left: state.x,
+        top: state.y,
+        right: state.x.saturating_add(state.w.min(48)),
+        bottom: state.y.saturating_add(state.h.min(31)),
+    };
+    unsafe { !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_null() }
+}
+
+fn destroy_note(hwnd: HWND) {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<Note>;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+        if !ptr.is_null() {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+unsafe extern "system" fn controller_proc(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match message {
+        TRAY => match lp as u16 as u32 {
+            WM_CONTEXTMENU | WM_RBUTTONUP => {
+                let (x, y) = point(wp as LPARAM);
+                let all = with_app(|app| {
+                    if app.notes.is_empty() {
+                        "Show all notes"
+                    } else {
+                        "Hide all notes"
+                    }
+                })
+                .unwrap_or("Show all notes");
+                let command = popup(
+                    hwnd,
+                    x,
+                    y,
+                    &[
+                        (10, "New note", 0),
+                        (11, "Open note manager\tCtrl+Alt+N", 0),
+                        (12, all, 0),
+                        (13, "Settings", 0),
+                        (0, "", MF_SEPARATOR),
+                        (14, "Exit", 0),
+                    ],
+                );
+                menu_command(hwnd, command);
+            }
+            NIN_SELECT | NIN_KEY_SELECT => menu_command(hwnd, MENU_MANAGER),
+            _ => (),
+        },
+        WM_HOTKEY | OPEN_MANAGER => menu_command(hwnd, MENU_MANAGER),
+        WM_CLOSE => menu_command(hwnd, MENU_EXIT),
+        CLOSE_NOTE => report(
+            hwnd,
+            with_app(|app| {
+                let target = wp as HWND;
+                let path = app
+                    .notes
+                    .iter()
+                    .find(|&(_, &window)| window == target)
+                    .map(|(path, _)| path.clone());
+                if let Some(path) = path {
+                    app.hide_note(&path, false)?;
+                }
+                Ok(())
+            }),
+        ),
+        FOREGROUND_CHANGED => unsafe {
+            SetTimer(hwnd, DESKTOP_TIMER, 90, None);
+        },
+        STATE_DIRTY => {
+            with_app(App::mark_state);
+        }
+        WM_TIMER => match wp {
+            SAVE_TIMER => report(hwnd, with_app(App::save_state)),
+            IDLE_TIMER => GDI.with(|cell| {
+                if let Ok(mut gdi) = cell.try_borrow_mut() {
+                    gdi.scratch.idle();
+                    gdi.images.idle();
+                }
+            }),
+            WATCH_TIMER => {
+                with_app(|app| {
+                    app.watcher = Watcher::new(&app.store.root).ok();
+                    if app.watcher.is_some() {
+                        unsafe {
+                            KillTimer(hwnd, WATCH_TIMER);
+                        }
+                        for &note in app.notes.values() {
+                            with_note(note, |item| item.reload(note));
+                        }
+                    }
+                });
+            }
+            BENCH_TIMER => {
+                unsafe {
+                    KillTimer(hwnd, BENCH_TIMER);
+                }
+                if let Some(Err(err)) = with_app(App::measure) {
+                    error(hwnd, err);
+                }
+                menu_command(hwnd, MENU_EXIT);
+            }
+            DESKTOP_TIMER => {
+                unsafe {
+                    KillTimer(hwnd, DESKTOP_TIMER);
+                }
+                with_app(App::sync_desktop);
+            }
+            EXIT_RETRY_TIMER => {
+                unsafe {
+                    KillTimer(hwnd, EXIT_RETRY_TIMER);
+                }
+                menu_command(hwnd, MENU_EXIT);
+            }
+            _ => (),
+        },
+        BENCH_COMMAND => {
+            with_app(|app| {
+                if app.benchmark.is_some()
+                    && let Some(note) = app.notes.values().nth(wp).copied()
+                {
+                    with_note(note, |note_data| {
+                        note_data.state.mode = match lp {
+                            0 => Mode::Desktop,
+                            2 => Mode::Top,
+                            _ => Mode::Normal,
+                        };
+                        note_data.resistant = lp == 3;
+                        apply_mode(note, note_data);
+                    });
+                }
+            });
+        }
+        BENCH_RESULT => {
+            if let Some(Err(err)) = with_app(App::measure) {
+                error(hwnd, err);
+            }
+        }
+        _ => {
+            let restored = with_app(|app| {
+                if message != app.taskbar_created {
+                    return false;
+                }
+                app.add_tray();
+                for &note in app.notes.values() {
+                    with_note(note, |item| {
+                        if item.protected() {
+                            apply_mode(note, item);
+                        }
+                    });
+                }
+                true
+            })
+            .unwrap_or(false);
+            if !restored {
+                return unsafe { DefWindowProcW(hwnd, message, wp, lp) };
+            }
+        }
+    }
+    0
+}
+
+fn report(hwnd: HWND, result: Option<io::Result<()>>) {
+    if let Some(Err(err)) = result {
+        error(hwnd, err);
+    }
+}
+
+fn menu_command(hwnd: HWND, command: u32) {
+    match command {
+        MENU_NEW => report(
+            hwnd,
+            with_app(|app| app.new_note(Path::new(""), None).map(|_| ())),
+        ),
+        MENU_MANAGER => {
+            manager::open();
+        }
+        MENU_ALL => report(hwnd, with_app(App::set_all)),
+        MENU_SETTINGS => manager::settings(hwnd),
+        MENU_EXIT => {
+            let result = with_app(|app| {
+                if app.exit_pending {
+                    return Ok(false);
+                }
+                app.exit_pending = true;
+                let result: io::Result<bool> = (|| {
+                    for &note in app.notes.values() {
+                        with_note(note, |item| item.save(note)).unwrap()?;
+                    }
+                    app.save_state()?;
+                    Ok(true)
+                })();
+                if result.is_err() {
+                    app.exit_pending = false;
+                }
+                result
+            });
+            match result {
+                Some(Ok(true)) => unsafe {
+                    UnregisterHotKey(hwnd, HOTKEY);
+                    PostQuitMessage(0);
+                },
+                Some(Err(err)) => error(hwnd, err),
+                None => unsafe {
+                    SetTimer(hwnd, EXIT_RETRY_TIMER, 100, None);
+                },
+                _ => (),
+            }
+        }
+        _ => (),
+    }
+}
+
+impl App {
+    fn measure(&mut self) -> io::Result<()> {
+        let Some(bench) = &self.benchmark else {
+            return Ok(());
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2).cast(),
+                counters.cb,
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        let visible = self
+            .notes
+            .values()
+            .filter(|&&note| unsafe { IsWindowVisible(note) != 0 && IsIconic(note) == 0 })
+            .count();
+        let private = counters.PrivateWorkingSetSize;
+        let (thumbnails, thumbnail_bytes) = GDI.with(|cell| cell.borrow().images.usage());
+        fs::write(
+            &bench.result,
+            format!(
+                "notes={}\nvisible={}\nprivate_working_set_bytes={}\nworking_set_bytes={}\nprivate_commit_bytes={}\nthumbnail_count={thumbnails}\nthumbnail_bytes={thumbnail_bytes}\n",
+                self.notes.len(),
+                visible,
+                private,
+                counters.WorkingSetSize,
+                counters.PrivateUsage
+            ),
+        )
+    }
+}
+
+fn benchmark_text(index: usize) -> String {
+    let mut text = format!("# Note {}\n\n", index + 1);
+    let paragraph = "## Work in progress\n- [ ] Review **bold**, *italic*, and ***both*** today.\n- [x] Mark ~~obsolete~~ tasks complete.\n1. Check the `build` output.\n2. Read [docs](https://example.org/docs).\n- Record what changed and the next step.\n\n";
+    while text.len() < 5000 {
+        text.push_str(paragraph);
+    }
+    text
+}
+
+fn benchmark_image(path: &Path, seed: u8) -> io::Result<()> {
+    use std::io::Write;
+    const WIDTH: u32 = 1024;
+    const HEIGHT: u32 = 600;
+    const HEADER: u32 = 54;
+    let mut file = io::BufWriter::new(fs::File::create(path)?);
+    let pixel_bytes = WIDTH * HEIGHT * 3;
+    let mut header = [0_u8; HEADER as usize];
+    header[..2].copy_from_slice(b"BM");
+    for (index, value) in [
+        (2, pixel_bytes + HEADER),
+        (10, HEADER),
+        (14, 40),
+        (18, WIDTH),
+        (22, HEIGHT),
+        (34, pixel_bytes),
+    ] {
+        header[index..index + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    header[26] = 1;
+    header[28] = 24;
+    file.write_all(&header)?;
+    let mut row = [0_u8; WIDTH as usize * 3];
+    for y in 0..HEIGHT {
+        for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&[seed.wrapping_mul(15), (y / 3) as u8, (x / 4) as u8]);
+        }
+        file.write_all(&row)?;
+    }
+    file.flush()
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    with_app(|app| unsafe {
+        PostMessageW(app.controller, FOREGROUND_CHANGED, 0, 0);
+    });
+}
+
+fn extended_style(mode: Mode, resistant: bool) -> u32 {
+    if mode == Mode::Normal && !resistant {
+        WS_EX_APPWINDOW
+    } else {
+        WS_EX_TOOLWINDOW
+    }
+}
+
+impl App {
+    fn sync_desktop(&mut self) {
+        let foreground = unsafe { GetForegroundWindow() };
+        let host = desktop_host();
+        let on_note = self.notes.values().any(|&hwnd| {
+            hwnd == foreground && with_note(hwnd, |note| note.protected()) == Some(true)
+        });
+        self.desktop_focused = !foreground.is_null()
+            && (foreground == host
+                || foreground == unsafe { GetShellWindow() }
+                || self.desktop_focused && on_note);
+        for &hwnd in self.notes.values() {
+            with_note(hwnd, |note| {
+                let over_desktop =
+                    self.desktop_focused && note.state.mode != Mode::Top && note.protected();
+                if note.over_desktop != over_desktop || note.state.mode == Mode::Desktop {
+                    note.over_desktop = over_desktop;
+                    apply_mode(hwnd, note);
+                }
+            });
+        }
+    }
+}
+
+fn desktop_overlay(hwnd: HWND) -> HWND {
+    // Keep the desktop overlay below permanent topmost windows. Explorer can
+    // raise Progman to the front of the non-topmost band while showing it.
+    let mut window = unsafe { GetTopWindow(null_mut()) };
+    let mut last = HWND_TOPMOST;
+    while !window.is_null() {
+        if unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST == 0 {
+            break;
+        }
+        if window != hwnd {
+            last = window;
+        }
+        window = unsafe { GetWindow(window, GW_HWNDNEXT) };
+    }
+    last
+}
+
+fn desktop_host() -> HWND {
+    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> windows_sys::core::BOOL {
+        unsafe {
+            if !FindWindowExW(hwnd, null_mut(), w!("SHELLDLL_DefView"), null()).is_null() {
+                *(data as *mut HWND) = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut host: HWND = null_mut();
+    unsafe {
+        EnumWindows(Some(find), (&mut host as *mut HWND) as LPARAM);
+    }
+    if host.is_null() {
+        unsafe { GetShellWindow() }
+    } else {
+        host
+    }
+}
+
+fn desktop_order(hwnd: HWND, host: HWND) -> HWND {
+    // Place just above the desktop host when there is a normal window to anchor
+    // after. Keep the window top-level so Explorer cannot destroy it on restart.
+    if host.is_null() {
+        return HWND_BOTTOM;
+    }
+    let mut previous = unsafe { GetWindow(host, GW_HWNDPREV) };
+    while !previous.is_null() {
+        let mut class = [0_u16; 16];
+        let length = unsafe { GetClassNameW(previous, class.as_mut_ptr(), class.len() as i32) };
+        let known = length > 0
+            && class[..length as usize]
+                .iter()
+                .copied()
+                .eq("tackmd.Note".encode_utf16())
+            && unsafe { GetWindowThreadProcessId(previous, null_mut()) == GetCurrentThreadId() };
+        let pinned =
+            known && with_note(previous, |note| note.state.mode == Mode::Desktop) == Some(true);
+        if previous != hwnd
+            && !pinned
+            && unsafe {
+                IsWindowVisible(previous) != 0
+                    && IsIconic(previous) == 0
+                    && GetWindowLongW(previous, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
+            }
+        {
+            return previous;
+        }
+        previous = unsafe { GetWindow(previous, GW_HWNDPREV) };
+    }
+    HWND_BOTTOM
+}
+
+fn apply_mode(hwnd: HWND, note: &mut Note) {
+    note.pending_mode = true;
+    note.over_desktop &= note.state.mode != Mode::Top && note.protected();
+    note.desktop = if note.state.mode == Mode::Desktop {
+        desktop_host()
+    } else {
+        null_mut()
+    };
+    let z = match note.state.mode {
+        Mode::Top => HWND_TOPMOST,
+        Mode::Normal => HWND_NOTOPMOST,
+        Mode::Desktop => desktop_order(hwnd, note.desktop),
+    };
+    unsafe {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let current = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next = (current & !(WS_EX_APPWINDOW | WS_EX_TOOLWINDOW))
+            | extended_style(note.state.mode, note.resistant);
+        if current != next {
+            let visible = IsWindowVisible(hwnd) != 0;
+            if visible {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                flags | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+            if visible {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        if note.over_desktop {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(hwnd, desktop_overlay(hwnd), 0, 0, 0, 0, flags);
+        } else {
+            if note.state.mode == Mode::Desktop {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            }
+            SetWindowPos(hwnd, z, 0, 0, 0, 0, flags);
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+    note.pending_mode = false;
+}
+
+fn capture(hwnd: HWND, note: &mut Note) {
+    unsafe {
+        if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+            return;
+        }
+    }
+    let rect = window_rect(hwnd);
+    note.state.x = rect.left;
+    note.state.y = rect.top;
+    note.state.w = rect.right - rect.left;
+    note.state.h = rect.bottom - rect.top;
+}
+
+fn protected_position(hwnd: HWND, note: &mut Note, lp: LPARAM) {
+    if note.pending_mode || lp == 0 {
+        return;
+    }
+    let position = unsafe { &mut *(lp as *mut WINDOWPOS) };
+    if note.protected() {
+        position.flags &= !SWP_HIDEWINDOW;
+        if position.x <= -30_000 && position.y <= -30_000 {
+            position.flags |= SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            unsafe {
+                PostMessageW(hwnd, SHOW_MODE, 0, 0);
+            }
+        }
+    }
+    if note.state.mode == Mode::Desktop && !note.over_desktop && position.flags & SWP_NOZORDER == 0
+    {
+        position.hwndInsertAfter = desktop_order(hwnd, note.desktop);
+    }
+}
+
+const PIN_DESKTOP: u32 = 30;
+const PIN_NORMAL: u32 = 31;
+const PIN_TOP: u32 = 32;
+const CUT: u32 = 40;
+const COPY: u32 = 41;
+const PASTE: u32 = 42;
+const UNDO: u32 = 43;
+const REDO: u32 = 44;
+const THEME: u32 = 50;
+const HIDE: u32 = 60;
+
+unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCCREATE => unsafe {
+            let params = (*(lp as *const CREATESTRUCTW)).lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, params as isize);
+        },
+        WM_NCDESTROY => unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        },
+        WM_NCCALCSIZE => return 0,
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            if with_note(hwnd, |note| paint(hwnd, note)).is_some() {
+                return 0;
+            }
+        }
+        WM_NCHITTEST => {
+            if let Some(hit) = with_note(hwnd, |note| hit_chrome(hwnd, note, lp)) {
+                return hit as LRESULT;
+            }
+        }
+        WM_GETMINMAXINFO => {
+            with_note(hwnd, |note| unsafe {
+                let sizes = &mut *(lp as *mut MINMAXINFO);
+                sizes.ptMinTrackSize.x = scale(150, note.dpi);
+                sizes.ptMinTrackSize.y = scale(100, note.dpi);
+            });
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            with_note(hwnd, |note| {
+                note.focused = msg == WM_SETFOCUS;
+                unsafe {
+                    if note.focused {
+                        CreateCaret(hwnd, null_mut(), scale(1, note.dpi), scale(17, note.dpi));
+                        ShowCaret(hwnd);
+                    } else {
+                        DestroyCaret();
+                        note.editor.high_surrogate = 0;
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            });
+            return 0;
+        }
+        WM_KEYDOWN => {
+            let mut handled = false;
+            let mut command = 0;
+            with_note(hwnd, |note| {
+                let ctrl = down(VK_CONTROL);
+                let shift = down(VK_SHIFT);
+                let ed = &mut note.editor;
+                let key = wp as u16;
+                handled = true;
+                let mut changed = false;
+                match (key, ctrl) {
+                    (0x41, true) => {
+                        ed.select(0, false);
+                        ed.select(ed.text.len(), true);
+                    }
+                    (0x43, true) => command = COPY,
+                    (0x58, true) => command = CUT,
+                    (0x56, true) => command = PASTE,
+                    (0x5a, true) => command = if shift { REDO } else { UNDO },
+                    (0x59, true) => command = REDO,
+                    (VK_LEFT | VK_RIGHT, _) => {
+                        let forward = key == VK_RIGHT;
+                        let selection = ed.selection();
+                        let position = if !shift && !selection.is_empty() {
+                            if forward {
+                                selection.end
+                            } else {
+                                selection.start
+                            }
+                        } else if ctrl {
+                            ed.word(ed.cursor, forward)
+                        } else {
+                            ed.character(ed.cursor, forward)
+                        };
+                        ed.select(position, shift);
+                    }
+                    (VK_HOME | VK_END, _) => {
+                        let right = key == VK_END;
+                        let position = if ctrl {
+                            if right { ed.text.len() } else { 0 }
+                        } else {
+                            ed.line_end(right)
+                        };
+                        ed.select(position, shift);
+                    }
+                    (VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT, _) => {
+                        let page =
+                            (client_rect(hwnd).bottom - note.title_height() - scale(21, note.dpi))
+                                .max(1);
+                        let amount = match key {
+                            VK_UP => -1,
+                            VK_DOWN => 1,
+                            VK_PRIOR => -page,
+                            _ => page,
+                        };
+                        let position = with_layout(hwnd, note, |gdi, dc, ed| {
+                            gdi.layout
+                                .vertical(dc, ed, &mut gdi.fonts, note.dpi, amount)
+                        });
+                        if let Some(position) = position {
+                            note.editor.select(position, shift);
+                        }
+                    }
+                    (VK_BACK | VK_DELETE, _) => {
+                        let mut range = ed.selection();
+                        if range.is_empty() {
+                            let forward = key == VK_DELETE;
+                            let other = if ctrl {
+                                ed.word(ed.cursor, forward)
+                            } else {
+                                ed.character(ed.cursor, forward)
+                            };
+                            range = ed.cursor.min(other)..ed.cursor.max(other);
+                        }
+                        changed = ed.replace(range, "");
+                    }
+                    (VK_RETURN, false) => changed = ed.enter(),
+                    (VK_TAB, false) => changed = ed.insert("    "),
+                    (VK_ESCAPE, false) => ed.select(ed.cursor, false),
+                    _ => handled = false,
+                }
+                if handled && command == 0 {
+                    refresh_editor(hwnd, note, changed, true);
+                }
+            });
+            if command != 0 {
+                note_command(hwnd, command);
+            }
+            if handled {
+                return 0;
+            }
+        }
+        WM_CHAR => {
+            with_note(hwnd, |note| {
+                let value = wp as u16;
+                if (0xd800..=0xdbff).contains(&value) {
+                    note.editor.high_surrogate = value;
+                    return;
+                }
+                let high = std::mem::take(&mut note.editor.high_surrogate);
+                let character = if (0xdc00..=0xdfff).contains(&value) && high != 0 {
+                    char::from_u32(
+                        0x10000 + ((u32::from(high) - 0xd800) << 10) + u32::from(value) - 0xdc00,
+                    )
+                } else {
+                    char::from_u32(u32::from(value))
+                };
+                if let Some(character) = character.filter(|value| !value.is_control()) {
+                    let changed = note.editor.insert(character.encode_utf8(&mut [0; 4]));
+                    refresh_editor(hwnd, note, changed, true);
+                }
+            });
+            return 0;
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            click(hwnd, lp, msg == WM_LBUTTONDBLCLK);
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            with_note(hwnd, |note| {
+                if !note.editor.dragging {
+                    return;
+                }
+                let (x, y) = point(lp);
+                if y < note.title_height() || y >= client_rect(hwnd).bottom {
+                    let offset = if y < note.title_height() { -1 } else { 1 };
+                    scroll(hwnd, note, scale(16, note.dpi) * offset);
+                }
+                if let Some((position, _)) = editor_hit(hwnd, note, x, y, false) {
+                    note.editor.select(position, true);
+                    refresh_editor(hwnd, note, false, false);
+                }
+            });
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            with_note(hwnd, |note| note.editor.dragging = false);
+            unsafe {
+                if msg == WM_LBUTTONUP && GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+            }
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            with_note(hwnd, |note| {
+                scroll(
+                    hwnd,
+                    note,
+                    -i32::from((wp >> 16) as i16) * scale(56, note.dpi) / 120,
+                )
+            });
+            return 0;
+        }
+        WM_CONTEXTMENU | CONTEXT => {
+            let (mut x, mut y) = point(lp);
+            if (x, y) == (-1, -1) {
+                let rect = window_rect(hwnd);
+                x = rect.left + 12;
+                y = rect.top + 31;
+            }
+            let pin_only = msg == CONTEXT && wp == 1;
+            note_context(hwnd, x, y, pin_only);
+            return 0;
+        }
+        WM_SETCURSOR => {
+            if lp as u16 as u32 == HTCLIENT
+                && let Some(icon) = with_note(hwnd, |note| {
+                    let mut cursor = POINT::default();
+                    unsafe {
+                        GetCursorPos(&mut cursor);
+                        ScreenToClient(hwnd, &mut cursor);
+                    }
+                    if cursor.y < note.title_height() {
+                        IDC_ARROW
+                    } else {
+                        IDC_IBEAM
+                    }
+                })
+            {
+                unsafe {
+                    SetCursor(LoadCursorW(null_mut(), icon));
+                }
+                return 1;
+            }
+        }
+        WM_DROPFILES => {
+            let drop = wp as HDROP;
+            let paths = images::image_files(drop);
+            unsafe {
+                DragFinish(drop);
+            }
+            let outcome = with_note(hwnd, |note| {
+                let markup = images::import(&note.path, &paths)?;
+                insert_images(hwnd, note, &markup);
+                Ok(())
+            });
+            report(hwnd, outcome);
+            return 0;
+        }
+        WM_DPICHANGED => {
+            let rect = unsafe { *(lp as *const RECT) };
+            with_note(hwnd, |note| note.dpi = (wp as u16 as u32).max(1));
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            with_note(hwnd, |note| {
+                if note.focused {
+                    unsafe {
+                        DestroyCaret();
+                        CreateCaret(hwnd, null_mut(), scale(1, note.dpi), scale(17, note.dpi));
+                        ShowCaret(hwnd);
+                    }
+                }
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            });
+            return 0;
+        }
+        WM_WINDOWPOSCHANGING => {
+            with_note(hwnd, |note| protected_position(hwnd, note, lp));
+        }
+        WM_WINDOWPOSCHANGED => {
+            with_note(hwnd, |note| {
+                let pos = unsafe { &*(lp as *const WINDOWPOS) };
+                if pos.flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
+                    capture(hwnd, note);
+                    unsafe {
+                        PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+            });
+        }
+        WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+            with_note(hwnd, |note| {
+                if note.protected() {
+                    unsafe {
+                        PostMessageW(hwnd, SHOW_MODE, 0, 0);
+                    }
+                }
+            });
+        }
+        WM_SYSCOMMAND if wp & 0xfff0 == SC_MINIMIZE as usize => {
+            if with_note(hwnd, |note| note.protected()) == Some(true) {
+                return 0;
+            }
+        }
+        SHOW_MODE => {
+            if with_note(hwnd, |note| note.protected()) == Some(true) {
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                with_note(hwnd, |note| apply_mode(hwnd, note));
+            }
+            return 0;
+        }
+        WM_TIMER if wp == SAVE_TIMER => {
+            save_note(hwnd);
+            return 0;
+        }
+        SAVE_NOW => {
+            save_note(hwnd);
+            return 0;
+        }
+        WM_CLOSE => {
+            with_note(hwnd, |note| unsafe {
+                PostMessageW(note.controller, CLOSE_NOTE, hwnd as usize, 0);
+            });
+            return 0;
+        }
+        _ => (),
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn save_note(hwnd: HWND) {
+    if let Some(Err(err)) = with_note(hwnd, |note| note.save(hwnd)) {
+        error(hwnd, err);
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                SetTimer(hwnd, SAVE_TIMER, 5000, None);
+            }
+        }
+    }
+}
+
+fn down(key: u16) -> bool {
+    unsafe { GetKeyState(i32::from(key)) < 0 }
+}
+
+fn hit_chrome(hwnd: HWND, note: &Note, lp: LPARAM) -> u32 {
+    let (x, y) = point(lp);
+    let mut pt = POINT { x, y };
+    unsafe {
+        ScreenToClient(hwnd, &mut pt);
+    }
+    let rect = client_rect(hwnd);
+    let edge = scale(5, note.dpi);
+    if unsafe { IsZoomed(hwnd) == 0 } {
+        let sides = (pt.x < edge, pt.x >= rect.right - edge);
+        if pt.y < edge {
+            return if sides.0 {
+                HTTOPLEFT
+            } else if sides.1 {
+                HTTOPRIGHT
+            } else {
+                HTTOP
+            };
+        }
+        if pt.y >= rect.bottom - edge {
+            return if sides.0 {
+                HTBOTTOMLEFT
+            } else if sides.1 {
+                HTBOTTOMRIGHT
+            } else {
+                HTBOTTOM
+            };
+        }
+        if sides.0 {
+            return HTLEFT;
+        }
+        if sides.1 {
+            return HTRIGHT;
+        }
+    }
+    if pt.y < note.title_height() && pt.x < rect.right - scale(65, note.dpi) {
+        HTCAPTION
+    } else {
+        HTCLIENT
+    }
+}
+
+fn paint(hwnd: HWND, note: &mut Note) {
+    let mut paint = PAINTSTRUCT::default();
+    let target = unsafe { BeginPaint(hwnd, &mut paint) };
+    if target.is_null() {
+        return;
+    }
+    unsafe {
+        HideCaret(hwnd);
+    }
+    GDI.with(|cell| {
+        let Ok(mut gdi) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Gdi {
+            fonts,
+            brushes,
+            images,
+            layout,
+            scratch,
+        } = &mut *gdi;
+        let clip = paint.rcPaint;
+        let buffer = scratch.begin(target, clip);
+        let dc = buffer.map_or(target, |(dc, _)| dc);
+        let saved = unsafe { SaveDC(dc) };
+        let rect = client_rect(hwnd);
+        let palette = Palette::theme(note.state.theme);
+        let top = note.title_height();
+        brushes.fill(dc, clip, palette.paper);
+        if clip.top < top {
+            let title_rect = RECT {
+                bottom: top,
+                ..rect
+            };
+            brushes.fill(dc, title_rect, palette.title);
+            let label_rect = RECT {
+                left: scale(12, note.dpi),
+                right: rect.right - scale(69, note.dpi),
+                ..title_rect
+            };
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+            draw_text(
+                dc,
+                fonts.get(note.dpi, 0, 1),
+                &note.title,
+                label_rect,
+                palette.text,
+                flags,
+            );
+            let pin = match note.state.mode {
+                Mode::Desktop => "↓",
+                Mode::Normal => "◇",
+                Mode::Top => "↑",
+            };
+            let pin_rect = RECT {
+                left: rect.right - scale(64, note.dpi),
+                right: rect.right - scale(35, note.dpi),
+                ..title_rect
+            };
+            draw_text(
+                dc,
+                fonts.get(note.dpi, 0, 0),
+                pin,
+                pin_rect,
+                palette.text,
+                flags | DT_CENTER,
+            );
+            let close = RECT {
+                left: rect.right - scale(35, note.dpi),
+                ..title_rect
+            };
+            draw_text(
+                dc,
+                fonts.get(note.dpi, 0, 0),
+                "×",
+                close,
+                palette.text,
+                flags | DT_CENTER,
+            );
+        }
+        if clip.bottom > top {
+            unsafe {
+                IntersectClipRect(dc, 0, top, rect.right, rect.bottom);
+            }
+            layout.build(
+                dc,
+                &note.editor,
+                fonts,
+                images,
+                LayoutParams {
+                    dpi: note.dpi,
+                    width: rect.right,
+                    focused: note.focused,
+                    file: &note.path,
+                },
+            );
+            let view = (rect.bottom - top).max(0);
+            note.editor.scroll = note.editor.scroll.min((layout.height - view).max(0));
+            layout.draw(
+                dc,
+                &note.editor,
+                &mut Paint {
+                    fonts,
+                    brushes,
+                    images,
+                },
+                DrawParams {
+                    dpi: note.dpi,
+                    top,
+                    clip,
+                    focused: note.focused,
+                    palette,
+                    hwnd,
+                    viewport: RECT { top, ..rect },
+                    file: &note.path,
+                },
+            );
+            let max_scroll = (layout.height - view).max(0);
+            if max_scroll != 0 && view > 0 {
+                let thumb = (view * view / layout.height)
+                    .max(scale(15, note.dpi))
+                    .min(view);
+                let y = top
+                    + (i64::from(view - thumb) * i64::from(note.editor.scroll)
+                        / i64::from(max_scroll)) as i32;
+                brushes.fill(
+                    dc,
+                    RECT {
+                        left: rect.right - scale(4, note.dpi),
+                        right: rect.right - scale(2, note.dpi),
+                        top: y,
+                        bottom: y + thumb,
+                    },
+                    palette.muted,
+                );
+            }
+            if note.focused {
+                position_caret(hwnd, note, layout.caret(dc, &note.editor, fonts, note.dpi));
+            }
+        }
+        unsafe {
+            RestoreDC(dc, saved);
+        }
+        if let Some((_, previous)) = buffer {
+            scratch.end(target, clip, previous);
+        }
+    });
+    unsafe {
+        if note.focused {
+            ShowCaret(hwnd);
+        }
+        EndPaint(hwnd, &paint);
+    }
+}
+
+fn with_layout<T>(
+    hwnd: HWND,
+    note: &Note,
+    action: impl FnOnce(&mut Gdi, HDC, &Editor) -> T,
+) -> Option<T> {
+    with_layout_focus(hwnd, note, note.focused, action)
+}
+
+fn with_layout_focus<T>(
+    hwnd: HWND,
+    note: &Note,
+    focused: bool,
+    action: impl FnOnce(&mut Gdi, HDC, &Editor) -> T,
+) -> Option<T> {
+    GDI.with(|cell| {
+        let mut gdi = cell.try_borrow_mut().ok()?;
+        let dc = unsafe { GetDC(hwnd) };
+        if dc.is_null() {
+            return None;
+        }
+        let saved = unsafe { SaveDC(dc) };
+        let Gdi {
+            fonts,
+            images,
+            layout,
+            ..
+        } = &mut *gdi;
+        let rect = client_rect(hwnd);
+        layout.build(
+            dc,
+            &note.editor,
+            fonts,
+            images,
+            LayoutParams {
+                dpi: note.dpi,
+                width: rect.right,
+                focused,
+                file: &note.path,
+            },
+        );
+        let value = action(&mut gdi, dc, &note.editor);
+        unsafe {
+            RestoreDC(dc, saved);
+            ReleaseDC(hwnd, dc);
+        }
+        Some(value)
+    })
+}
+
+fn position_caret(hwnd: HWND, note: &Note, (x, y, height): (i32, i32, i32)) {
+    let top = note.title_height();
+    let y = top + y + (height - scale(17, note.dpi)) / 2 - note.editor.scroll;
+    unsafe {
+        SetCaretPos(
+            x,
+            if y >= top && y < client_rect(hwnd).bottom {
+                y
+            } else {
+                -100
+            },
+        );
+    }
+}
+
+fn refresh_editor(hwnd: HWND, note: &mut Note, changed: bool, reveal: bool) {
+    if changed {
+        note.queue_save(hwnd);
+    }
+    if reveal
+        && let Some((caret, total)) = with_layout(hwnd, note, |gdi, dc, ed| {
+            (
+                gdi.layout.caret(dc, ed, &mut gdi.fonts, note.dpi),
+                gdi.layout.height,
+            )
+        })
+    {
+        let view = (client_rect(hwnd).bottom - note.title_height()).max(0);
+        let (_, y, height) = caret;
+        if y < note.editor.scroll {
+            note.editor.scroll = y;
+        }
+        if y + height > note.editor.scroll + view {
+            note.editor.scroll = y + height - view;
+        }
+        note.editor.scroll = note.editor.scroll.clamp(0, (total - view).max(0));
+        if note.focused {
+            position_caret(hwnd, note, caret);
+        }
+    }
+    unsafe {
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+fn scroll(hwnd: HWND, note: &mut Note, delta: i32) {
+    if let Some(height) = with_layout(hwnd, note, |gdi, _, _| gdi.layout.height) {
+        let area = (client_rect(hwnd).bottom - note.title_height()).max(0);
+        note.editor.scroll = (note.editor.scroll + delta).clamp(0, (height - area).max(0));
+        unsafe {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+}
+
+fn editor_hit(hwnd: HWND, note: &Note, x: i32, y: i32, formatted: bool) -> Option<(usize, Action)> {
+    with_layout_focus(hwnd, note, note.focused && !formatted, |gdi, dc, ed| {
+        gdi.layout.hit(
+            dc,
+            ed,
+            &mut gdi.fonts,
+            note.dpi,
+            x,
+            y - note.title_height() + ed.scroll,
+        )
+    })
+}
+
+fn click(hwnd: HWND, lp: LPARAM, double: bool) {
+    let (x, y) = point(lp);
+    let mut follow = None;
+    let mut focus = false;
+    with_note(hwnd, |note| {
+        if y < note.title_height() {
+            if x >= client_rect(hwnd).right - scale(35, note.dpi) {
+                unsafe {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            } else {
+                let mut location = POINT {
+                    x,
+                    y: note.title_height(),
+                };
+                unsafe {
+                    ClientToScreen(hwnd, &mut location);
+                    PostMessageW(hwnd, CONTEXT, 1, packed(location.x, location.y));
+                }
+            }
+            return;
+        }
+        let ctrl = down(VK_CONTROL);
+        let Some((position, action)) = editor_hit(hwnd, note, x, y, false) else {
+            return;
+        };
+        match action {
+            Action::Check(at) => {
+                let value = if note.editor.text.as_bytes()[at] == b' ' {
+                    "x"
+                } else {
+                    " "
+                };
+                let cursor = note.editor.cursor;
+                let anchor = note.editor.anchor;
+                let changed = note.editor.replace(at..at + 1, value);
+                note.editor.cursor = cursor;
+                note.editor.anchor = anchor;
+                refresh_editor(hwnd, note, changed, false);
+                return;
+            }
+            Action::Image(range) => {
+                follow = images::image_path(&note.path, &note.editor.text[range])
+                    .filter(|path| path.is_file())
+                    .map(wide);
+                return;
+            }
+            Action::Link(range) if ctrl || !note.focused => {
+                let target = &note.editor.text[range];
+                if ["https://", "http://", "mailto:"].iter().any(|prefix| {
+                    target
+                        .get(..prefix.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                }) {
+                    follow = Some(wide(target));
+                } else if let Some(path) =
+                    images::image_path(&note.path, target).filter(|path| storage::is_note(path))
+                {
+                    follow = Some(wide(path));
+                }
+                return;
+            }
+            _ => (),
+        }
+        focus = true;
+        if double {
+            let left = note
+                .editor
+                .word(note.editor.character(position, true), false);
+            let right = note.editor.word(position, true);
+            note.editor.select(left, false);
+            note.editor.select(right, true);
+        } else {
+            note.editor.select(position, down(VK_SHIFT));
+            note.editor.dragging = true;
+        }
+        refresh_editor(hwnd, note, false, true);
+    });
+    if focus {
+        unsafe {
+            SetFocus(hwnd);
+            if !double {
+                SetCapture(hwnd);
+            }
+        }
+    }
+    if let Some(target) = follow {
+        let handle = unsafe {
+            ShellExecuteW(
+                hwnd,
+                w!("open"),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if handle as usize <= 32 {
+            error(hwnd, "Windows could not open the target.");
+        }
+    }
+}
+
+fn packed(x: i32, y: i32) -> LPARAM {
+    i32::from(x as u16) as LPARAM | (i32::from(y as u16) as LPARAM) << 16
+}
+
+fn note_context(hwnd: HWND, x: i32, y: i32, pin_only: bool) {
+    let Some((mode, theme)) = with_note(hwnd, |note| (note.state.mode, note.state.theme)) else {
+        return;
+    };
+    let check = |value| {
+        if value == mode {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        }
+    };
+    let theme_check = |value| {
+        if value == theme {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        }
+    };
+    let mut items = vec![
+        (30, "Desktop only", check(Mode::Desktop)),
+        (31, "Normal window", check(Mode::Normal)),
+        (32, "On top only", check(Mode::Top)),
+    ];
+    if !pin_only {
+        items.extend([
+            (0, "", MF_SEPARATOR),
+            (43, "Undo\tCtrl+Z", 0),
+            (44, "Redo\tCtrl+Y", 0),
+            (40, "Cut\tCtrl+X", 0),
+            (41, "Copy\tCtrl+C", 0),
+            (42, "Paste\tCtrl+V", 0),
+            (0, "", MF_SEPARATOR),
+            (50, "Yellow", theme_check(0)),
+            (51, "Light", theme_check(1)),
+            (52, "Dark", theme_check(2)),
+            (53, "Pink", theme_check(3)),
+            (54, "Green", theme_check(4)),
+            (55, "Blue", theme_check(5)),
+            (0, "", MF_SEPARATOR),
+            (60, "Hide note", 0),
+        ]);
+    }
+    note_command(hwnd, popup(hwnd, x, y, &items));
+}
+
+fn note_command(hwnd: HWND, command: u32) {
+    report(
+        hwnd,
+        with_note(hwnd, |note| {
+            let changed = match command {
+                PIN_DESKTOP | PIN_NORMAL | PIN_TOP => {
+                    note.state.mode = match command {
+                        PIN_DESKTOP => Mode::Desktop,
+                        PIN_TOP => Mode::Top,
+                        _ => Mode::Normal,
+                    };
+                    apply_mode(hwnd, note);
+                    unsafe {
+                        PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+                    }
+                    return Ok(());
+                }
+                HIDE => {
+                    unsafe {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    return Ok(());
+                }
+                THEME..=55 => {
+                    note.state.theme = (command - THEME) as u8;
+                    unsafe {
+                        PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    return Ok(());
+                }
+                COPY => {
+                    note.editor.copy(hwnd);
+                    return Ok(());
+                }
+                CUT => {
+                    note.editor.copy(hwnd);
+                    note.editor.insert("")
+                }
+                UNDO | REDO => note.editor.undo(command == REDO),
+                PASTE => {
+                    if let Some(markup) = images::paste(hwnd, &note.path)? {
+                        insert_images(hwnd, note, &markup);
+                        return Ok(());
+                    }
+                    editor::clipboard_text(hwnd).is_some_and(|text| note.editor.insert(&text))
+                }
+                _ => return Ok(()),
+            };
+            refresh_editor(hwnd, note, changed, true);
+            Ok(())
+        }),
+    );
+}
+
+fn insert_images(hwnd: HWND, note: &mut Note, markup: &str) {
+    if markup.is_empty() {
+        return;
+    }
+    let range = note.editor.selection();
+    let before = &note.editor.text[..range.start];
+    let after = &note.editor.text[range.end..];
+    let prefix = if before.is_empty() || before.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let suffix = if after.starts_with('\n') { "" } else { "\n" };
+    let changed = note.editor.insert(&format!("{prefix}{markup}{suffix}"));
+    if suffix.is_empty() && note.editor.cursor < note.editor.text.len() {
+        note.editor.select(note.editor.cursor + 1, false);
+    }
+    refresh_editor(hwnd, note, changed, true);
+}
