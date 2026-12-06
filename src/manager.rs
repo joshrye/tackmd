@@ -2,11 +2,13 @@ use crate::{
     app::{self, with_app},
     editor::{Brushes, Palette, mix_color},
     icons::Icons,
+    search::{self, SearchQuery},
     storage::{self, DEFAULT_CUSTOM_COLOR},
     tags,
     win::*,
 };
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsString, c_void},
@@ -71,6 +73,15 @@ fn card_height(preview_lines: u8, dpi: u32) -> i32 {
         s(72)
     } else {
         s(66) + i32::from(preview_lines) * s(19) + s(14)
+    }
+}
+
+fn search_card_height(snippet_lines: u8, dpi: u32) -> i32 {
+    let s = |v| scale(v, dpi);
+    if snippet_lines == 0 {
+        card_height(0, dpi)
+    } else {
+        s(66) + i32::from(snippet_lines) * s(19) + s(30)
     }
 }
 
@@ -237,6 +248,14 @@ pub fn refresh_soon(hwnd: HWND) {
         unsafe {
             PostMessageW(hwnd, REFRESH, 0, 0);
         }
+    }
+}
+
+pub fn invalidate_path(hwnd: HWND, path: &Path) {
+    if !hwnd.is_null() {
+        with_manager(hwnd, |state| {
+            state.dirty_paths.insert(path.to_owned());
+        });
     }
 }
 
@@ -462,7 +481,8 @@ struct NoteEntry {
     open: bool,
     pinned: bool,
     preview: String,
-    body_lower: String,
+    folded: String,
+    live_rev: Option<u64>,
     modified: Option<SystemTime>,
     timestamp: String,
 }
@@ -472,6 +492,7 @@ struct TagRow {
     filter: TagFilter,
     label: String,
     count: usize,
+    total_count: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -647,6 +668,7 @@ struct ManagerFonts {
     pill: HFONT,
     card_title: HFONT,
     card_body: HFONT,
+    card_body_bold: HFONT,
 }
 
 impl Default for ManagerFonts {
@@ -660,6 +682,7 @@ impl Default for ManagerFonts {
             pill: null_mut(),
             card_title: null_mut(),
             card_body: null_mut(),
+            card_body_bold: null_mut(),
         }
     }
 }
@@ -678,6 +701,7 @@ impl ManagerFonts {
         self.pill = make_font(scale(12, dpi), 400);
         self.card_title = make_font(scale(17, dpi), 700);
         self.card_body = make_font(scale(14, dpi), 400);
+        self.card_body_bold = make_font(scale(14, dpi), 700);
     }
 
     fn release(&mut self) {
@@ -689,6 +713,7 @@ impl ManagerFonts {
             &mut self.pill,
             &mut self.card_title,
             &mut self.card_body,
+            &mut self.card_body_bold,
         ] {
             if !slot.is_null() {
                 unsafe {
@@ -728,10 +753,15 @@ fn make_font(height_px: i32, weight: i32) -> HFONT {
 }
 
 struct Manager {
+    root: PathBuf,
     notes: Vec<NoteEntry>,
+    dirty_paths: BTreeSet<PathBuf>,
     tag_rows: Vec<TagRow>,
     visible: Vec<usize>,
     active_tag: TagFilter,
+    query_text: String,
+    query: SearchQuery,
+    scope_total: usize,
     sort: SortOrder,
     selected: BTreeSet<PathBuf>,
     anchor: Option<usize>,
@@ -750,15 +780,21 @@ struct Manager {
     orig_edit_proc: Option<WNDPROCFunction>,
     custom_colors: [u32; 16],
     preview_lines: u8,
+    cached_preview_lines: u8,
 }
 
 impl Default for Manager {
     fn default() -> Self {
         Self {
+            root: PathBuf::new(),
             notes: Vec::new(),
+            dirty_paths: BTreeSet::new(),
             tag_rows: Vec::new(),
             visible: Vec::new(),
             active_tag: TagFilter::All,
+            query_text: String::new(),
+            query: SearchQuery::default(),
+            scope_total: 0,
             sort: SortOrder::Recent,
             selected: BTreeSet::new(),
             anchor: None,
@@ -776,6 +812,7 @@ impl Default for Manager {
             brushes: Brushes::default(),
             orig_edit_proc: None,
             preview_lines: storage::DEFAULT_PREVIEW_LINES,
+            cached_preview_lines: storage::DEFAULT_PREVIEW_LINES,
             custom_colors: [
                 rgb(255, 246, 194),
                 rgb(229, 245, 224),
@@ -850,14 +887,16 @@ unsafe extern "system" fn search_edit_proc(
                 }
                 return 0;
             }
-            if wp as u16 == b'A' as u16 && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0 {
+            if matches!(wp as u16, 0x41 | 0x46)
+                && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0
+            {
                 unsafe {
                     SendMessageW(hwnd, EM_SETSEL, 0, -1);
                 }
                 return 0;
             }
         }
-        WM_CHAR if matches!(wp as u16, 1 | 13 | 27) => {
+        WM_CHAR if matches!(wp as u16, 1 | 6 | 13 | 27) => {
             return 0;
         }
         WM_PAINT => {
@@ -957,6 +996,9 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let id = wp as u16;
             let notice = (wp >> 16) as u16 as u32;
             if id == FILTER && notice == EN_CHANGE {
+                with_manager(hwnd, |state| {
+                    state.grid_scroll = 0;
+                });
                 populate(hwnd);
                 invalidate_search(hwnd);
             }
@@ -1070,7 +1112,7 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         REFRESH => {
             unsafe {
-                SetTimer(hwnd, REFRESH_TIMER, 120, None);
+                SetTimer(hwnd, REFRESH_TIMER, 150, None);
             }
             return 0;
         }
@@ -1159,6 +1201,99 @@ fn invalidate_search(hwnd: HWND) {
     }
 }
 
+fn sync_closed_entry(
+    full: &Path,
+    path: PathBuf,
+    cache: &mut BTreeMap<PathBuf, NoteEntry>,
+    modified: Option<SystemTime>,
+    preview_lines: u8,
+    now: SystemTime,
+) -> NoteEntry {
+    if let Some(mut cached) = cache.remove(&path)
+        && !cached.open
+        && cached.modified.is_some()
+        && cached.modified == modified
+    {
+        cached.timestamp = modified
+            .map(|t| format_timestamp(t, now))
+            .unwrap_or_default();
+        return cached;
+    }
+    let text = fs::read_to_string(full).unwrap_or_default();
+    let note_state = storage::state_from_text(&text).unwrap_or_default();
+    build_note_entry(
+        path,
+        &text,
+        note_state,
+        false,
+        None,
+        modified,
+        preview_lines,
+        now,
+    )
+}
+
+fn format_empty_state(notes_empty: bool, query: &SearchQuery) -> String {
+    if notes_empty {
+        "No notes yet. Click + New Note to create one.".to_owned()
+    } else if query.is_active() {
+        format!("No notes match '{}'", query.raw_trimmed)
+    } else {
+        "No notes match the current filter.".to_owned()
+    }
+}
+
+fn format_footer_status(
+    visible_len: usize,
+    scope_total: usize,
+    selected_len: usize,
+    query_active: bool,
+) -> String {
+    if query_active {
+        let noun = if scope_total == 1 { "Note" } else { "Notes" };
+        format!("{visible_len} of {scope_total} {noun} | Selected: {selected_len}")
+    } else {
+        let noun = if visible_len == 1 { "Note" } else { "Notes" };
+        format!("{visible_len} {noun} | Selected: {selected_len}")
+    }
+}
+
+fn build_note_entry(
+    path: PathBuf,
+    text: &str,
+    note_state: storage::State,
+    open: bool,
+    live_rev: Option<u64>,
+    modified: Option<SystemTime>,
+    preview_lines: u8,
+    now: SystemTime,
+) -> NoteEntry {
+    let title = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let tags = tags::from_text(text);
+    let preview = extract_preview(text, preview_lines);
+    let folded = search::build_folded_entry(&title, text);
+    let timestamp = modified
+        .map(|t| format_timestamp(t, now))
+        .unwrap_or_default();
+    NoteEntry {
+        path,
+        title,
+        tags,
+        color: note_state.color,
+        open,
+        pinned: note_state.pinned,
+        preview,
+        folded,
+        live_rev,
+        modified,
+        timestamp,
+    }
+}
+
 fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
     unsafe {
         KillTimer(hwnd, REFRESH_TIMER);
@@ -1179,49 +1314,65 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
             return;
         }
     };
+    let (prev_root, prev_preview_lines, prev_notes, dirty_paths) = with_manager(hwnd, |state| {
+        (
+            state.root.clone(),
+            state.cached_preview_lines,
+            std::mem::take(&mut state.notes),
+            std::mem::take(&mut state.dirty_paths),
+        )
+    })
+    .unwrap_or_default();
+    let mut cache: BTreeMap<PathBuf, NoteEntry> =
+        if prev_root == root && prev_preview_lines == preview_lines {
+            prev_notes
+                .into_iter()
+                .filter(|entry| !dirty_paths.contains(&entry.path))
+                .map(|entry| (entry.path.clone(), entry))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
     let now = SystemTime::now();
     let notes: Vec<_> = paths
         .into_iter()
         .map(|path| {
             let full = root.join(&path);
-            let live = with_app(|app| (app.is_open(&path), app.live_note_snapshot(&path)));
-            let (open, snapshot) = live.unwrap_or((false, None));
-            let text = snapshot
-                .as_ref()
-                .map(|(_, body)| body.clone())
-                .or_else(|| fs::read_to_string(&full).ok())
-                .unwrap_or_default();
-            let note_state = snapshot
-                .as_ref()
-                .map(|(s, _)| *s)
-                .or_else(|| storage::state_from_text(&text))
-                .unwrap_or_default();
-            let color = note_state.color;
-            let pinned = note_state.pinned;
-            let tags = tags::from_text(&text);
-            let preview = extract_preview(&text, preview_lines);
-            let body_lower = extract_search_body(&text);
+            let live_meta = with_app(|app| app.live_note_meta(&path)).flatten();
             let modified = fs::metadata(&full).ok().and_then(|m| m.modified().ok());
-            let timestamp = modified
-                .map(|t| format_timestamp(t, now))
-                .unwrap_or_default();
-            let title = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            NoteEntry {
-                path,
-                title,
-                tags,
-                color,
-                open,
-                pinned,
-                preview,
-                body_lower,
-                modified,
-                timestamp,
+            if let Some((live_state, live_rev)) = live_meta {
+                if let Some(mut cached) = cache.remove(&path)
+                    && cached.open
+                    && cached.live_rev == Some(live_rev)
+                {
+                    cached.color = live_state.color;
+                    cached.pinned = live_state.pinned;
+                    cached.modified = modified;
+                    cached.timestamp = modified
+                        .map(|t| format_timestamp(t, now))
+                        .unwrap_or_default();
+                    return cached;
+                }
+                let snapshot = with_app(|app| app.live_note_snapshot(&path)).flatten();
+                let text = snapshot
+                    .as_ref()
+                    .map(|(_, body)| body.clone())
+                    .or_else(|| fs::read_to_string(&full).ok())
+                    .unwrap_or_default();
+                let note_state = snapshot.as_ref().map_or(live_state, |(s, _)| *s);
+                return build_note_entry(
+                    path,
+                    &text,
+                    note_state,
+                    true,
+                    Some(live_rev),
+                    modified,
+                    preview_lines,
+                    now,
+                );
             }
+            sync_closed_entry(&full, path, &mut cache, modified, preview_lines, now)
         })
         .collect();
 
@@ -1245,18 +1396,21 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
             filter: TagFilter::All,
             label: "All notes".to_owned(),
             count: notes.len(),
+            total_count: notes.len(),
         });
         for (tag, count) in counts {
             state.tag_rows.push(TagRow {
                 filter: TagFilter::Tag(tag.clone()),
                 label: tag,
                 count,
+                total_count: count,
             });
         }
         state.tag_rows.push(TagRow {
             filter: TagFilter::Untagged,
             label: "untagged".to_owned(),
             count: untagged_count,
+            total_count: untagged_count,
         });
 
         let active_exists = state
@@ -1266,7 +1420,9 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
         if !active_exists {
             state.active_tag = TagFilter::All;
         }
+        state.root = root;
         state.preview_lines = preview_lines;
+        state.cached_preview_lines = preview_lines;
         state.notes = notes;
         if let Some(path) = select_path {
             state.selected.clear();
@@ -1280,47 +1436,55 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
     populate(hwnd);
 }
 
-fn note_matches_filter(note: &NoteEntry, active_tag: &TagFilter, query: &str) -> bool {
-    let matches_tag = match active_tag {
-        TagFilter::All => true,
-        TagFilter::Untagged => note.tags.is_empty(),
-        TagFilter::Tag(tag) => note.tags.contains(tag),
-    };
-    if !matches_tag {
-        return false;
-    }
-    if query.is_empty() {
-        return true;
-    }
-    let title_lower = note.title.to_lowercase();
-    query.split_whitespace().all(|term| {
-        if let Some(tag) = term.strip_prefix('#') {
-            !tag.is_empty() && note.tags.iter().any(|t| t.starts_with(tag))
-        } else {
-            title_lower.contains(term)
-                || note.body_lower.contains(term)
-                || note.tags.iter().any(|t| t.contains(term))
-        }
-    })
-}
+fn apply_filter(state: &mut Manager) {
+    state.query = search::parse_query(&state.query_text);
+    state.visible.clear();
+    state.scope_total = 0;
 
-fn populate(hwnd: HWND) {
-    let query = text(item(hwnd, FILTER)).to_lowercase();
-    with_manager(hwnd, |state| {
-        state.visible.clear();
-        for (i, note) in state.notes.iter().enumerate() {
-            if note_matches_filter(note, &state.active_tag, &query) {
+    let mut all_matches = 0usize;
+    let mut untagged_matches = 0usize;
+    let mut tag_matches: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (i, note) in state.notes.iter().enumerate() {
+        let matches_tag = match &state.active_tag {
+            TagFilter::All => true,
+            TagFilter::Untagged => note.tags.is_empty(),
+            TagFilter::Tag(tag) => note.tags.contains(tag),
+        };
+        if matches_tag {
+            state.scope_total += 1;
+        }
+        if search::matches_note(&note.folded, &state.query) {
+            all_matches += 1;
+            if note.tags.is_empty() {
+                untagged_matches += 1;
+            } else {
+                for tag in &note.tags {
+                    *tag_matches.entry(tag.clone()).or_insert(0) += 1;
+                }
+            }
+            if matches_tag {
                 state.visible.push(i);
             }
         }
+    }
 
-        sort_visible(state);
-        if state.selected.len() == 1
-            && let Some(selected_path) = state.selected.iter().next()
-            && let Some(vis_idx) = state
-                .visible
-                .iter()
-                .position(|&idx| &state.notes[idx].path == selected_path)
+    for row in &mut state.tag_rows {
+        row.count = match &row.filter {
+            TagFilter::All => all_matches,
+            TagFilter::Untagged => untagged_matches,
+            TagFilter::Tag(tag) => tag_matches.get(tag).copied().unwrap_or(0),
+        };
+    }
+
+    sort_visible(state);
+    if state.selected.len() == 1
+        && let Some(selected_path) = state.selected.iter().next()
+    {
+        if let Some(vis_idx) = state
+            .visible
+            .iter()
+            .position(|&idx| &state.notes[idx].path == selected_path)
         {
             if state.focus_idx.is_some() {
                 state.focus_idx = Some(vis_idx);
@@ -1328,7 +1492,23 @@ fn populate(hwnd: HWND) {
             if state.anchor.is_some() {
                 state.anchor = Some(vis_idx);
             }
+        } else {
+            state.focus_idx = None;
+            state.anchor = None;
         }
+    }
+}
+
+fn populate(hwnd: HWND) {
+    let search = item(hwnd, FILTER);
+    let query_text = if search.is_null() {
+        String::new()
+    } else {
+        text(search)
+    };
+    with_manager(hwnd, |state| {
+        state.query_text = query_text;
+        apply_filter(state);
     });
     recompute_layout(hwnd);
     unsafe {
@@ -1506,7 +1686,9 @@ fn recompute_layout_for(state: &mut Manager, w: i32, h: i32, dpi: u32) -> RECT {
         let heights = compute_card_heights(
             &state.notes,
             &state.visible,
+            &state.query,
             state.fonts.card_body,
+            state.fonts.card_body_bold,
             preview_avail_w,
             state.preview_lines,
             dpi,
@@ -1935,7 +2117,7 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
             Some(HitTarget::TagRow(idx)) => {
                 if let Some(row) = state.tag_rows.get(idx) {
                     if let TagFilter::Tag(tag) = &row.filter {
-                        return Context::Tag(tag.clone(), row.count);
+                        return Context::Tag(tag.clone(), row.total_count);
                     }
                 }
                 Context::None
@@ -2577,6 +2759,207 @@ fn show_tag_context_menu(hwnd: HWND, pt: POINT, tag: &str, count: usize) {
     }
 }
 
+struct SnippetRun {
+    text: String,
+    highlighted: bool,
+    x: i32,
+    y: i32,
+}
+
+struct PreparedCardSearch {
+    title_shown: String,
+    title_highlights: Vec<RECT>,
+    snippet_lines: Vec<SnippetRun>,
+    snippet_highlights: Vec<RECT>,
+    match_count_label: Option<String>,
+}
+
+fn fit_single_line_ellipsis<'a>(
+    dc: HDC,
+    font: HFONT,
+    text: &'a str,
+    avail_w: i32,
+) -> (Cow<'a, str>, usize) {
+    if text.is_empty() || avail_w <= 0 {
+        return (Cow::Borrowed(""), 0);
+    }
+    if measure_text(dc, font, text) <= avail_w {
+        return (Cow::Borrowed(text), text.len());
+    }
+    let ell_w = measure_text(dc, font, "\u{2026}");
+    let target_w = (avail_w - ell_w).max(0);
+    let mut kept = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let end = idx + ch.len_utf8();
+        if measure_text(dc, font, &text[..end]) <= target_w {
+            kept = end;
+        } else {
+            break;
+        }
+    }
+    let mut out = text[..kept].to_owned();
+    out.push('\u{2026}');
+    (Cow::Owned(out), kept)
+}
+
+fn prepare_card_search(
+    dc: HDC,
+    fonts: &ManagerFonts,
+    note: &NoteEntry,
+    card: &CardLayout,
+    query: &SearchQuery,
+    dpi: u32,
+    load_note_text: &mut impl FnMut(&NoteEntry) -> Option<String>,
+) -> PreparedCardSearch {
+    let s = |v| scale(v, dpi);
+    let pad_x = s(14);
+    let title_rect = RECT {
+        left: card.rect.left + pad_x,
+        top: card.rect.top + s(10),
+        right: card.pin_rect.left - s(4),
+        bottom: card.rect.top + s(34),
+    };
+    let title_avail_w = (title_rect.right - title_rect.left).max(1);
+    let (title_hl, _) = search::find_orig_highlights(&note.title, query);
+    let (title_shown_cow, kept_title_bytes) =
+        fit_single_line_ellipsis(dc, fonts.card_title, &note.title, title_avail_w);
+    let title_shown = title_shown_cow.into_owned();
+    let mut title_highlights = Vec::new();
+    for r in title_hl {
+        if r.start >= kept_title_bytes {
+            continue;
+        }
+        let end = r.end.min(kept_title_bytes);
+        let x0 = title_rect.left + measure_text(dc, fonts.card_title, &title_shown[..r.start]);
+        let x1 = title_rect.left + measure_text(dc, fonts.card_title, &title_shown[..end]);
+        if x1 > x0 {
+            title_highlights.push(RECT {
+                left: (x0 - s(2)).max(title_rect.left),
+                top: title_rect.top + s(2),
+                right: (x1 + s(2)).min(title_rect.right),
+                bottom: title_rect.bottom - s(2),
+            });
+        }
+    }
+
+    if !search::has_body_match(&note.folded, query) {
+        return PreparedCardSearch {
+            title_shown,
+            title_highlights,
+            snippet_lines: Vec::new(),
+            snippet_highlights: Vec::new(),
+            match_count_label: None,
+        };
+    }
+
+    let display_body = if let Some(raw) = load_note_text(note) {
+        search::extract_searchable_body(&raw)
+    } else if !note.preview.is_empty() && search::has_body_match(&search::build_folded_from_parts("", &note.preview), query) {
+        note.preview.clone()
+    } else {
+        search::split_folded(&note.folded).1.to_owned()
+    };
+
+    let snip_left = card.rect.left + pad_x;
+    let snip_top = card.rect.top + s(66);
+    let snip_right = card.rect.right - pad_x;
+    let snip_bottom = card.rect.bottom - s(26);
+    let avail_w = (snip_right - snip_left).max(1);
+    let line_h = s(19).max(1);
+    let max_lines = ((snip_bottom - snip_top) / line_h).clamp(1, 3) as usize;
+
+    let Some(snippet) = search::build_body_snippet(&display_body, query, avail_w, max_lines, |chunk| {
+        measure_text(dc, fonts.card_body_bold, chunk)
+    }) else {
+        return PreparedCardSearch {
+            title_shown,
+            title_highlights,
+            snippet_lines: Vec::new(),
+            snippet_highlights: Vec::new(),
+            match_count_label: None,
+        };
+    };
+
+    let match_count_label = Some(if snippet.total_matches == 1 {
+        "1 match".to_owned()
+    } else {
+        format!("{} matches", snippet.total_matches)
+    });
+
+    let line_ranges = search::plan_snippet_line_ranges(&snippet.text, avail_w, max_lines, |chunk| {
+        measure_text(dc, fonts.card_body_bold, chunk)
+    });
+    let mut snippet_lines = Vec::new();
+    let mut snippet_highlights = Vec::new();
+
+    for (line_idx, line_range) in line_ranges.into_iter().enumerate() {
+        let y = snip_top + line_idx as i32 * line_h;
+        if y >= snip_bottom {
+            break;
+        }
+        let mut x = snip_left;
+        let mut cursor = line_range.start;
+        for h in &snippet.highlights {
+            if h.end <= cursor {
+                continue;
+            }
+            if h.start >= line_range.end {
+                break;
+            }
+            if h.start > cursor {
+                let seg = &snippet.text[cursor..h.start];
+                let w = measure_text(dc, fonts.card_body, seg);
+                snippet_lines.push(SnippetRun {
+                    text: seg.to_owned(),
+                    highlighted: false,
+                    x,
+                    y,
+                });
+                x += w;
+            }
+            let hl_start = h.start.max(cursor);
+            let hl_end = h.end.min(line_range.end);
+            if hl_start < hl_end {
+                let seg = &snippet.text[hl_start..hl_end];
+                let w = measure_text(dc, fonts.card_body_bold, seg);
+                if w > 0 {
+                    snippet_highlights.push(RECT {
+                        left: (x - s(1)).max(snip_left),
+                        top: y + s(1),
+                        right: (x + w + s(1)).min(snip_right),
+                        bottom: (y + line_h - s(1)).min(snip_bottom),
+                    });
+                }
+                snippet_lines.push(SnippetRun {
+                    text: seg.to_owned(),
+                    highlighted: true,
+                    x,
+                    y,
+                });
+                x += w;
+                cursor = hl_end;
+            }
+        }
+        if cursor < line_range.end {
+            let seg = &snippet.text[cursor..line_range.end];
+            snippet_lines.push(SnippetRun {
+                text: seg.to_owned(),
+                highlighted: false,
+                x,
+                y,
+            });
+        }
+    }
+
+    PreparedCardSearch {
+        title_shown,
+        title_highlights,
+        snippet_lines,
+        snippet_highlights,
+        match_count_label,
+    }
+}
+
 fn paint_manager(hwnd: HWND) {
     let mut paint = PAINTSTRUCT::default();
     let target = unsafe { BeginPaint(hwnd, &mut paint) };
@@ -2591,7 +2974,30 @@ fn paint_manager(hwnd: HWND) {
     let search_has_text = !text(item(hwnd, FILTER)).is_empty();
 
     with_manager(hwnd, |state| {
-        render_manager(state, target, width, height, dpi, search_focused, search_has_text);
+        let root_dir = state.root.clone();
+        render_manager_with_loader(
+            state,
+            target,
+            width,
+            height,
+            dpi,
+            search_focused,
+            search_has_text,
+            &mut |note| {
+                if note.open {
+                    if let Some(Some((_, text))) =
+                        with_app(|app| app.live_note_snapshot(&note.path))
+                    {
+                        return Some(text);
+                    }
+                }
+                if !root_dir.as_os_str().is_empty() {
+                    fs::read_to_string(root_dir.join(&note.path)).ok()
+                } else {
+                    None
+                }
+            },
+        );
     });
 
     unsafe {
@@ -2599,6 +3005,7 @@ fn paint_manager(hwnd: HWND) {
     }
 }
 
+#[cfg(test)]
 fn render_manager(
     state: &mut Manager,
     target: HDC,
@@ -2608,10 +3015,61 @@ fn render_manager(
     search_focused: bool,
     search_has_text: bool,
 ) {
+    let root_dir = state.root.clone();
+    render_manager_with_loader(
+        state,
+        target,
+        width,
+        height,
+        dpi,
+        search_focused,
+        search_has_text,
+        &mut |note| {
+            if !root_dir.as_os_str().is_empty() {
+                fs::read_to_string(root_dir.join(&note.path)).ok()
+            } else {
+                None
+            }
+        },
+    );
+}
+
+fn render_manager_with_loader(
+    state: &mut Manager,
+    target: HDC,
+    width: i32,
+    height: i32,
+    dpi: u32,
+    search_focused: bool,
+    search_has_text: bool,
+    load_note_text: &mut impl FnMut(&NoteEntry) -> Option<String>,
+) {
     let s = |v| scale(v, dpi);
     state.fonts.ensure(dpi);
     let Some(dc) = state.buffer.begin(target, width, height) else {
         return;
+    };
+
+    let prepared_cards: Vec<Option<PreparedCardSearch>> = if state.query.has_positives() {
+        state
+            .layout
+            .cards
+            .iter()
+            .map(|card| {
+                let note = &state.notes[state.visible[card.visible_idx]];
+                Some(prepare_card_search(
+                    dc,
+                    &state.fonts,
+                    note,
+                    card,
+                    &state.query,
+                    dpi,
+                    load_note_text,
+                ))
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
 
         // Phase 1: Anti-aliased pixel fills, borders, cards, pills, and dividers.
@@ -2788,7 +3246,7 @@ fn render_manager(
             }
 
             // Note cards
-            for card in &l.cards {
+            for (card_slot, card) in l.cards.iter().enumerate() {
                 let note = &state.notes[state.visible[card.visible_idx]];
                 let is_selected = state.selected.contains(&note.path);
                 let is_hovered = matches!(
@@ -2903,6 +3361,30 @@ fn render_manager(
                         None,
                     );
                     px += pw + s(6);
+                }
+
+                // Translucent search match highlights behind title and body snippet runs
+                if let Some(Some(prep)) = prepared_cards.get(card_slot) {
+                    let (tr, tg, tb, ta) = highlight_tint(palette.paper);
+                    let hl_radius = s(3) as f32;
+                    for &hr in prep
+                        .title_highlights
+                        .iter()
+                        .chain(prep.snippet_highlights.iter())
+                    {
+                        tint_round_rect_px(
+                            pixels,
+                            width,
+                            height,
+                            Some(l.grid_rect),
+                            hr,
+                            hl_radius,
+                            tr,
+                            tg,
+                            tb,
+                            ta,
+                        );
+                    }
                 }
             }
 
@@ -3065,13 +3547,32 @@ fn render_manager(
             for &(idx, row_rect) in &l.tag_rows {
                 let row = &state.tag_rows[idx];
                 let selected = row.filter == state.active_tag;
-                let hash_color = if selected { TAG_SEL_MUTED } else { TEXT_MUTED };
+                let zero = row.count == 0;
+                let hash_color = if selected {
+                    TAG_SEL_MUTED
+                } else if zero {
+                    rgb(78, 78, 86)
+                } else {
+                    TEXT_MUTED
+                };
                 let label_color = if selected {
-                    rgb(255, 255, 255)
+                    if zero {
+                        TAG_SEL_MUTED
+                    } else {
+                        rgb(255, 255, 255)
+                    }
+                } else if zero {
+                    TEXT_DIM
                 } else {
                     TEXT_PRIMARY
                 };
-                let count_color = if selected { TAG_SEL_MUTED } else { TEXT_DIM };
+                let count_color = if selected {
+                    TAG_SEL_MUTED
+                } else if zero {
+                    rgb(84, 84, 92)
+                } else {
+                    TEXT_DIM
+                };
 
                 draw_text(
                     dc,
@@ -3188,44 +3689,53 @@ fn render_manager(
                 );
             }
             if state.visible.is_empty() {
-                let empty_msg = if state.notes.is_empty() {
-                    "No notes yet. Click + New Note to create one."
-                } else {
-                    "No notes match the current filter."
-                };
+                let empty_msg = format_empty_state(state.notes.is_empty(), &state.query);
                 draw_text(
                     dc,
                     state.fonts.ui,
-                    empty_msg,
+                    &empty_msg,
                     RECT {
                         left: l.grid_rect.left + s(24),
-                        top: l.grid_rect.top + s(40),
+                        top: l.grid_rect.top,
                         right: l.grid_rect.right - s(24),
-                        bottom: l.grid_rect.top + s(80),
+                        bottom: l.grid_rect.bottom,
                     },
                     TEXT_MUTED,
-                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
-            for card in &l.cards {
+            for (card_slot, card) in l.cards.iter().enumerate() {
                 let note = &state.notes[state.visible[card.visible_idx]];
                 let palette = Palette::custom(note.color);
                 let pad_x = s(14);
+                let prep = prepared_cards.get(card_slot).and_then(|o| o.as_ref());
 
                 // Card Title
-                draw_text(
-                    dc,
-                    state.fonts.card_title,
-                    &note.title,
-                    RECT {
-                        left: card.rect.left + pad_x,
-                        top: card.rect.top + s(10),
-                        right: card.pin_rect.left - s(4),
-                        bottom: card.rect.top + s(34),
-                    },
-                    palette.text,
-                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+                let title_rect = RECT {
+                    left: card.rect.left + pad_x,
+                    top: card.rect.top + s(10),
+                    right: card.pin_rect.left - s(4),
+                    bottom: card.rect.top + s(34),
+                };
+                if let Some(prep) = prep {
+                    draw_text(
+                        dc,
+                        state.fonts.card_title,
+                        &prep.title_shown,
+                        title_rect,
+                        palette.text,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                } else {
+                    draw_text(
+                        dc,
+                        state.fonts.card_title,
+                        &note.title,
+                        title_rect,
+                        palette.text,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
 
                 // Card Pushpin (pinned/unpinned state)
                 if note.pinned {
@@ -3305,7 +3815,38 @@ fn render_manager(
                     DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
                 );
 
-                if state.preview_lines > 0 && !note.preview.is_empty() {
+                if let Some(prep) = prep {
+                    let body_color = mix_color(palette.text, palette.paper, 16);
+                    let line_h = s(19).max(1);
+                    for run in &prep.snippet_lines {
+                        let font = if run.highlighted {
+                            state.fonts.card_body_bold
+                        } else {
+                            state.fonts.card_body
+                        };
+                        let color = if run.highlighted {
+                            palette.text
+                        } else {
+                            body_color
+                        };
+                        draw_run_text(dc, font, &run.text, run.x, run.y, line_h, color);
+                    }
+                    if let Some(count_label) = &prep.match_count_label {
+                        draw_text(
+                            dc,
+                            state.fonts.small,
+                            count_label,
+                            RECT {
+                                left: card.rect.left + pad_x,
+                                top: card.rect.bottom - s(24),
+                                right: card.rect.right - pad_x,
+                                bottom: card.rect.bottom - s(8),
+                            },
+                            palette.muted,
+                            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                        );
+                    }
+                } else if state.preview_lines > 0 && !note.preview.is_empty() {
                     // Card Body Preview (wrapped up to max allowed lines with ellipsis on overflow)
                     let body_color = mix_color(palette.text, palette.paper, 16);
                     draw_preview(
@@ -3330,16 +3871,11 @@ fn render_manager(
         }
 
         // Status bar text & action pills
-        let noun = if state.visible.len() == 1 {
-            "Note"
-        } else {
-            "Notes"
-        };
-        let status_text = format!(
-            "{} {} | Selected: {}",
+        let status_text = format_footer_status(
             state.visible.len(),
-            noun,
-            state.selected.len()
+            state.scope_total,
+            state.selected.len(),
+            state.query.is_active(),
         );
         draw_text(
             dc,
@@ -3423,11 +3959,54 @@ impl Drop for ScreenDc {
 fn compute_card_heights(
     notes: &[NoteEntry],
     visible: &[usize],
+    query: &SearchQuery,
     font: HFONT,
+    bold_font: HFONT,
     preview_avail_w: i32,
     max_lines: u8,
     dpi: u32,
 ) -> Vec<i32> {
+    if query.has_positives() {
+        let windows: Vec<Option<String>> = visible
+            .iter()
+            .map(|&idx| search::folded_body_snippet_window(&notes[idx].folded, query))
+            .collect();
+        let needs_measure = windows.iter().any(Option::is_some);
+        let screen = needs_measure.then(ScreenDc::get);
+        let dc = screen.as_ref().map_or(null_mut(), |s| s.0);
+        let measure_font = if !bold_font.is_null() { bold_font } else { font };
+        let prev_font = if !dc.is_null() && !measure_font.is_null() {
+            unsafe { SelectObject(dc, measure_font) }
+        } else {
+            null_mut()
+        };
+        let mut wide_buf = Vec::new();
+        let safe_w = (preview_avail_w * 88 / 100).max(1);
+        let heights = windows
+            .into_iter()
+            .map(|win| match win {
+                None => card_height(0, dpi),
+                Some(text) => {
+                    let lines = if dc.is_null() {
+                        3
+                    } else {
+                        count_preview_lines(&text, safe_w, 3, &mut |s| {
+                            measure_selected_text(dc, &mut wide_buf, s)
+                        })
+                        .clamp(1, 3)
+                    };
+                    search_card_height(lines, dpi)
+                }
+            })
+            .collect();
+        if !dc.is_null() && !prev_font.is_null() {
+            unsafe {
+                SelectObject(dc, prev_font);
+            }
+        }
+        return heights;
+    }
+
     if max_lines == 0 {
         return vec![card_height(0, dpi); visible.len()];
     }
@@ -3892,9 +4471,104 @@ fn draw_resize_dots(pixels: &mut [u32], width: i32, height: i32, grip: RECT, dpi
     }
 }
 
-fn extract_search_body(text: &str) -> String {
-    let start = tags::body_start(text);
-    text.get(start..).unwrap_or("").to_lowercase()
+fn draw_run_text(dc: HDC, font: HFONT, text: &str, x: i32, top: i32, line_h: i32, color: u32) {
+    if text.is_empty() {
+        return;
+    }
+    let wide_text: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let prev = SelectObject(dc, font);
+        let mut tm = TEXTMETRICW::default();
+        GetTextMetricsW(dc, &mut tm);
+        let y = top + (line_h - tm.tmHeight) / 2;
+        SetTextColor(dc, color);
+        TextOutW(dc, x, y, wide_text.as_ptr(), wide_text.len() as i32);
+        SelectObject(dc, prev);
+    }
+}
+
+fn highlight_tint(paper: u32) -> (u32, u32, u32, f32) {
+    let paper = paper & 0x00ff_ffff;
+    let r = paper & 0xff;
+    let g = (paper >> 8) & 0xff;
+    let b = (paper >> 16) & 0xff;
+    if is_dark(paper) {
+        let close = (r as i32 - 95).abs() + (g as i32 - 80).abs() + (b as i32 - 47).abs() < 80;
+        if close {
+            (255, 255, 255, 0.24)
+        } else {
+            (245, 185, 55, 0.28)
+        }
+    } else {
+        let close = (r as i32 - 230).abs() + (g as i32 - 145).abs() + (b as i32 - 10).abs() < 95;
+        if close {
+            (0, 0, 0, 0.18)
+        } else {
+            (230, 145, 10, 0.28)
+        }
+    }
+}
+
+fn tint_round_rect_px(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    clip: Option<RECT>,
+    rect: RECT,
+    radius: f32,
+    r_ch: u32,
+    g_ch: u32,
+    b_ch: u32,
+    alpha: f32,
+) {
+    let rw = (rect.right - rect.left) as f32;
+    let rh = (rect.bottom - rect.top) as f32;
+    if rw <= 0.0 || rh <= 0.0 || alpha <= 0.0 {
+        return;
+    }
+    let r = radius.min(rw * 0.5).min(rh * 0.5).max(0.0);
+    let (bx0, by0, bx1, by1) = match clip {
+        Some(c) => (
+            rect.left.max(c.left).max(0),
+            rect.top.max(c.top).max(0),
+            rect.right.min(c.right).min(width),
+            rect.bottom.min(c.bottom).min(height),
+        ),
+        None => (
+            rect.left.max(0),
+            rect.top.max(0),
+            rect.right.min(width),
+            rect.bottom.min(height),
+        ),
+    };
+    if bx0 >= bx1 || by0 >= by1 {
+        return;
+    }
+    let cx = (rect.left + rect.right) as f32 * 0.5;
+    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+    let half_w = rw * 0.5 - r;
+    let half_h = rh * 0.5 - r;
+    let stride = width as usize;
+
+    for y in by0..by1 {
+        let row = y as usize * stride;
+        let py = y as f32 + 0.5;
+        let dy = (py - cy).abs() - half_h;
+        for x in bx0..bx1 {
+            let px = x as f32 + 0.5;
+            let dx = (px - cx).abs() - half_w;
+            let dist = if dx > 0.0 && dy > 0.0 {
+                (dx * dx + dy * dy).sqrt() - r
+            } else {
+                dx.max(dy) - r
+            };
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = row + x as usize;
+                pixels[idx] = blend_dib(pixels[idx], r_ch, g_ch, b_ch, alpha * cov);
+            }
+        }
+    }
 }
 
 pub fn extract_preview(text: &str, preview_lines: u8) -> String {
@@ -5867,7 +6541,11 @@ mod tests {
                 open: true,
                 pinned: true,
                 preview: "Quick reminder to check the build specs and upload the latest build to staging.".to_owned(),
-                body_lower: String::new(),
+                folded: search::build_folded_from_parts(
+                    "Test note",
+                    "Quick reminder to check the build specs and upload the latest build to staging.",
+                ),
+                live_rev: None,
                 modified: None,
                 timestamp: "2m ago".to_owned(),
             },
@@ -5879,7 +6557,11 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: "Refining the backend parser logic. Need to test with edge cases.".to_owned(),
-                body_lower: String::new(),
+                folded: search::build_folded_from_parts(
+                    "saddo sad",
+                    "Refining the backend parser logic. Need to test with edge cases.",
+                ),
+                live_rev: None,
                 modified: None,
                 timestamp: "1h ago".to_owned(),
             },
@@ -5891,7 +6573,11 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: "Review feedback from the dev lead and prepare the sprint demo.".to_owned(),
-                body_lower: String::new(),
+                folded: search::build_folded_from_parts(
+                    "you are him",
+                    "Review feedback from the dev lead and prepare the sprint demo.",
+                ),
+                live_rev: None,
                 modified: None,
                 timestamp: "Oct 12".to_owned(),
             },
@@ -5903,7 +6589,11 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: "Milk, Bread, Eggs, Coffee, Fruit, Olive Oil".to_owned(),
-                body_lower: String::new(),
+                folded: search::build_folded_from_parts(
+                    "Grocery list",
+                    "Milk, Bread, Eggs, Coffee, Fruit, Olive Oil",
+                ),
+                live_rev: None,
                 modified: None,
                 timestamp: "Oct 11".to_owned(),
             },
@@ -5915,7 +6605,11 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: "UI grid layouts, tag colors, GDI rendering optimizations and smooth scrolling".to_owned(),
-                body_lower: String::new(),
+                folded: search::build_folded_from_parts(
+                    "ideas!",
+                    "UI grid layouts, tag colors, GDI rendering optimizations and smooth scrolling",
+                ),
+                live_rev: None,
                 modified: None,
                 timestamp: "Oct 10".to_owned(),
             },
@@ -5925,36 +6619,43 @@ mod tests {
                 filter: TagFilter::All,
                 label: "All notes".to_owned(),
                 count: 5,
+                total_count: 5,
             },
             TagRow {
                 filter: TagFilter::Tag("work".to_owned()),
                 label: "work".to_owned(),
                 count: 2,
+                total_count: 2,
             },
             TagRow {
                 filter: TagFilter::Tag("urgent".to_owned()),
                 label: "urgent".to_owned(),
                 count: 1,
+                total_count: 1,
             },
             TagRow {
                 filter: TagFilter::Tag("important".to_owned()),
                 label: "important".to_owned(),
                 count: 1,
+                total_count: 1,
             },
             TagRow {
                 filter: TagFilter::Tag("todo".to_owned()),
                 label: "todo".to_owned(),
                 count: 1,
+                total_count: 1,
             },
             TagRow {
                 filter: TagFilter::Tag("scratchpad".to_owned()),
                 label: "scratchpad".to_owned(),
                 count: 0,
+                total_count: 0,
             },
             TagRow {
                 filter: TagFilter::Untagged,
                 label: "untagged".to_owned(),
                 count: 2,
+                total_count: 2,
             },
         ];
         state.visible = (0..5).collect();
@@ -6163,7 +6864,8 @@ mod tests {
                 open: true,
                 pinned: false,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: Some(t1),
                 timestamp: String::new(),
             },
@@ -6175,7 +6877,8 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: Some(t3),
                 timestamp: String::new(),
             },
@@ -6187,7 +6890,8 @@ mod tests {
                 open: true,
                 pinned: false,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: Some(t2),
                 timestamp: String::new(),
             },
@@ -6199,7 +6903,8 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: Some(t2),
                 timestamp: String::new(),
             },
@@ -6243,7 +6948,8 @@ mod tests {
                 open: false,
                 pinned: true,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: Some(t1),
                 timestamp: String::new(),
             },
@@ -6255,7 +6961,8 @@ mod tests {
                 open: true,
                 pinned: false,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: Some(t4),
                 timestamp: String::new(),
             },
@@ -6267,7 +6974,8 @@ mod tests {
                 open: true,
                 pinned: true,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: Some(t2),
                 timestamp: String::new(),
             },
@@ -6279,7 +6987,8 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: Some(t3),
                 timestamp: String::new(),
             },
@@ -6441,30 +7150,297 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_whole_body_independent_of_preview() {
+    fn search_matches_whole_body_independent_of_preview_and_excludes_metadata() {
         let mut raw = String::from("---\nx: 1\ny: 2\nopacity: 90\ntags: #work\n---\n\n");
         for i in 0..400 {
             raw.push_str(&format!("filler{i:03} "));
         }
-        raw.push_str("\nNeedleDeepInBody");
+        raw.push_str("\nNeedleDeepInBody\n![alt text](.assets/secret-url.png)");
 
-        let note = NoteEntry {
-            path: PathBuf::from("Deep.md"),
-            title: "Deep".to_owned(),
-            tags: vec!["work".to_owned()],
-            color: DEFAULT_CUSTOM_COLOR,
-            open: false,
-            pinned: false,
-            preview: extract_preview(&raw, 0),
-            body_lower: extract_search_body(&raw),
-            modified: None,
-            timestamp: String::new(),
-        };
+        let note = build_note_entry(
+            PathBuf::from("Deep.md"),
+            &raw,
+            storage::State::default(),
+            false,
+            None,
+            None,
+            0,
+            UNIX_EPOCH,
+        );
         assert!(note.preview.is_empty());
-        assert!(note_matches_filter(&note, &TagFilter::All, "needledeepinbody"));
-        assert!(note_matches_filter(&note, &TagFilter::All, "filler399 needledeepinbody"));
-        assert!(note_matches_filter(&note, &TagFilter::All, "#wo needledeepinbody"));
-        assert!(!note_matches_filter(&note, &TagFilter::All, "opacity"));
+        assert!(search::matches_note(&note.folded, &search::parse_query("needledeepinbody")));
+        assert!(search::matches_note(
+            &note.folded,
+            &search::parse_query("filler399 needledeepinbody")
+        ));
+        assert!(search::matches_note(&note.folded, &search::parse_query("\"alt text\"")));
+        // Frontmatter, tags metadata, and image URLs are excluded.
+        assert!(!search::matches_note(&note.folded, &search::parse_query("opacity")));
+        assert!(!search::matches_note(&note.folded, &search::parse_query("#work")));
+        assert!(!search::matches_note(&note.folded, &search::parse_query("secret-url")));
+        assert!(!search::matches_note(&note.folded, &search::parse_query("tag:work")));
+    }
+
+    #[test]
+    fn search_updates_live_sidebar_counts_scope_total_and_card_heights() {
+        let mut state = Manager::default();
+        let raw_a = "---\ntags: #work\n---\n\nStraße planning\n\nSecond line about graph performance.";
+        let raw_b = "---\ntags: #personal\n---\n\nBody without query word";
+        let raw_c = "Tags: #work\nJust plain ﬁle notes on graph\nand great design.";
+        let raw_d = "Untagged note about graph and draft ideas";
+        state.notes = vec![
+            build_note_entry(
+                PathBuf::from("Alpha.md"),
+                raw_a,
+                storage::State { pinned: true, ..Default::default() },
+                false,
+                None,
+                None,
+                2,
+                UNIX_EPOCH,
+            ),
+            build_note_entry(
+                PathBuf::from("Graph Title.md"),
+                raw_b,
+                storage::State::default(),
+                false,
+                None,
+                None,
+                2,
+                UNIX_EPOCH,
+            ),
+            build_note_entry(
+                PathBuf::from("Gamma.md"),
+                raw_c,
+                storage::State::default(),
+                false,
+                None,
+                None,
+                2,
+                UNIX_EPOCH,
+            ),
+            build_note_entry(
+                PathBuf::from("Delta.md"),
+                raw_d,
+                storage::State::default(),
+                false,
+                None,
+                None,
+                2,
+                UNIX_EPOCH,
+            ),
+        ];
+        state.tag_rows = vec![
+            TagRow {
+                filter: TagFilter::All,
+                label: "All notes".to_owned(),
+                count: 4,
+                total_count: 4,
+            },
+            TagRow {
+                filter: TagFilter::Tag("work".to_owned()),
+                label: "work".to_owned(),
+                count: 2,
+                total_count: 2,
+            },
+            TagRow {
+                filter: TagFilter::Tag("personal".to_owned()),
+                label: "personal".to_owned(),
+                count: 1,
+                total_count: 1,
+            },
+            TagRow {
+                filter: TagFilter::Untagged,
+                label: "untagged".to_owned(),
+                count: 1,
+                total_count: 1,
+            },
+        ];
+
+        // Filter to #work sidebar scope and query `graph -draft`:
+        // - Alpha (#work) matches in body
+        // - Graph Title (#personal) matches ONLY in title (stays in sidebar count for #personal = 1!)
+        // - Gamma (#work) matches in body
+        // - Delta (untagged) is excluded by `-draft` (sidebar untagged count = 0!)
+        state.active_tag = TagFilter::Tag("work".to_owned());
+        state.query_text = "graph -draft".to_owned();
+        apply_filter(&mut state);
+
+        assert_eq!(state.scope_total, 2);
+        assert_eq!(state.visible, vec![0, 2]);
+        assert_eq!(state.tag_rows[0].count, 3); // All notes matching query
+        assert_eq!(state.tag_rows[1].count, 2); // #work
+        assert_eq!(state.tag_rows[2].count, 1); // #personal (updated even while #work is active)
+        assert_eq!(state.tag_rows[3].count, 0); // untagged -> 0 (dimmed)
+        assert_eq!(state.tag_rows[3].total_count, 1);
+
+        // Switching to #personal shows title-only match with compact card height; body match is taller.
+        state.active_tag = TagFilter::All;
+        state.query_text = "graph".to_owned();
+        apply_filter(&mut state);
+        recompute_layout_for(&mut state, 860, 600, 96);
+
+        let body_match_h = state.layout.cards[0].rect.bottom - state.layout.cards[0].rect.top;
+        let title_only_vis = state
+            .visible
+            .iter()
+            .position(|&i| state.notes[i].title == "Graph Title")
+            .unwrap();
+        let title_only_card = &state.layout.cards[title_only_vis];
+        let title_only_h = title_only_card.rect.bottom - title_only_card.rect.top;
+        assert_eq!(title_only_h, card_height(0, 96));
+        assert!(body_match_h > title_only_h);
+
+        let raw_map: BTreeMap<PathBuf, String> = [
+            (PathBuf::from("Alpha.md"), raw_a.to_owned()),
+            (PathBuf::from("Graph Title.md"), raw_b.to_owned()),
+            (PathBuf::from("Gamma.md"), raw_c.to_owned()),
+            (PathBuf::from("Delta.md"), raw_d.to_owned()),
+        ]
+        .into_iter()
+        .collect();
+
+        let screen = unsafe { GetDC(null_mut()) };
+        render_manager_with_loader(
+            &mut state,
+            screen,
+            860,
+            600,
+            96,
+            true,
+            true,
+            &mut |note| raw_map.get(&note.path).cloned(),
+        );
+        assert_eq!(state.buffer.pixels().len(), 860 * 600);
+
+        // Empty state render smoke check
+        state.query_text = "nonexistent-needle".to_owned();
+        apply_filter(&mut state);
+        assert!(state.visible.is_empty());
+        recompute_layout_for(&mut state, 860, 600, 96);
+        render_manager_with_loader(
+            &mut state,
+            screen,
+            860,
+            600,
+            96,
+            true,
+            true,
+            &mut |note| raw_map.get(&note.path).cloned(),
+        );
+        unsafe {
+            ReleaseDC(null_mut(), screen);
+        }
+        assert_eq!(state.buffer.pixels().len(), 860 * 600);
+    }
+
+    #[test]
+    fn search_footer_empty_state_mtime_cache_and_pastel_highlights() {
+        assert_eq!(
+            format_footer_status(3, 12, 1, true),
+            "3 of 12 Notes | Selected: 1"
+        );
+        assert_eq!(
+            format_footer_status(0, 1, 0, true),
+            "0 of 1 Note | Selected: 0"
+        );
+        assert_eq!(
+            format_footer_status(5, 5, 2, false),
+            "5 Notes | Selected: 2"
+        );
+        assert_eq!(
+            format_empty_state(false, &search::parse_query("  graph  ")),
+            "No notes match 'graph'"
+        );
+
+        // Verify mtime-gated disk reuse skips unchanged files and reloads when mtime changes.
+        let dir = std::env::temp_dir().join(format!("tackmd-search-mtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_rel = PathBuf::from("Note.md");
+        let file_full = dir.join(&file_rel);
+        fs::write(&file_full, "Initial body").unwrap();
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_760_000_100);
+        let initial = build_note_entry(
+            file_rel.clone(),
+            "Initial body",
+            storage::State::default(),
+            false,
+            None,
+            Some(t1),
+            2,
+            UNIX_EPOCH,
+        );
+        let mut cache = BTreeMap::from([(file_rel.clone(), initial)]);
+        // Overwrite content on disk WITHOUT changing the passed mtime -> cache hit skips disk read.
+        fs::write(&file_full, "Changed on disk").unwrap();
+        let reused = sync_closed_entry(&file_full, file_rel.clone(), &mut cache, Some(t1), 2, UNIX_EPOCH);
+        assert!(reused.folded.contains("initial body"));
+        assert!(!reused.folded.contains("changed on disk"));
+
+        // Different mtime -> cache miss reads new content from disk.
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_760_000_200);
+        let reloaded = sync_closed_entry(&file_full, file_rel, &mut cache, Some(t2), 2, UNIX_EPOCH);
+        assert!(reloaded.folded.contains("changed on disk"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Verify translucent highlight tint pixels are drawn on both pastel yellow and dark cards for Straße/stras.
+        let screen = unsafe { GetDC(null_mut()) };
+        for card_color in [rgb(255, 246, 194), rgb(37, 39, 44)] {
+            let palette = Palette::custom(card_color);
+            let raw = "Straße navigation";
+            let mut state = Manager {
+                notes: vec![build_note_entry(
+                    PathBuf::from("Road.md"),
+                    raw,
+                    storage::State {
+                        color: card_color,
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                    None,
+                    2,
+                    UNIX_EPOCH,
+                )],
+                query_text: "stras".to_owned(),
+                ..Default::default()
+            };
+            apply_filter(&mut state);
+            recompute_layout_for(&mut state, 860, 600, 96);
+            render_manager_with_loader(
+                &mut state,
+                screen,
+                860,
+                600,
+                96,
+                true,
+                true,
+                &mut |_| Some(raw.to_owned()),
+            );
+
+            let card_rect = state.layout.cards[0].rect;
+            let (tr, tg, tb, ta) = highlight_tint(palette.paper);
+            let paper_dib = to_dib_pixel(palette.paper);
+            let expected_tint = blend_dib(paper_dib, tr, tg, tb, ta) & 0x00ff_ffff;
+            let pixels = state.buffer.pixels();
+            let mut tint_pixels = 0usize;
+            for y in (card_rect.top + 60)..(card_rect.bottom - 20) {
+                for x in (card_rect.left + 10)..(card_rect.right - 10) {
+                    let px = pixels[(y * 860 + x) as usize] & 0x00ff_ffff;
+                    if px == expected_tint {
+                        tint_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                tint_pixels > 0,
+                "expected translucent highlight pixels for color {card_color:#08x}"
+            );
+        }
+        unsafe {
+            ReleaseDC(null_mut(), screen);
+        }
     }
 
     #[test]
@@ -6493,7 +7469,8 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two.".to_owned(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: None,
                 timestamp: "Just now".to_owned(),
             },
@@ -6505,7 +7482,8 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: "Short line".to_owned(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: None,
                 timestamp: "1m ago".to_owned(),
             },
@@ -6517,7 +7495,8 @@ mod tests {
                 open: false,
                 pinned: false,
                 preview: String::new(),
-                body_lower: String::new(),
+                folded: String::new(),
+                live_rev: None,
                 modified: None,
                 timestamp: "2m ago".to_owned(),
             },
@@ -6703,7 +7682,8 @@ mod tests {
                     open: false,
                     pinned: true,
                     preview: String::new(),
-                    body_lower: String::new(),
+                    folded: String::new(),
+                    live_rev: None,
                     modified: None,
                     timestamp: "1m ago".to_owned(),
                 },
@@ -6715,7 +7695,8 @@ mod tests {
                     open: false,
                     pinned: false,
                     preview: String::new(),
-                    body_lower: String::new(),
+                    folded: String::new(),
+                    live_rev: None,
                     modified: None,
                     timestamp: "1m ago".to_owned(),
                 },

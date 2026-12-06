@@ -173,6 +173,7 @@ struct Note {
     state_dirty: bool,
     disk_stamp: Option<(std::time::SystemTime, u64)>,
     image_click: Option<PathBuf>,
+    edit_rev: u64,
 }
 
 impl Note {
@@ -232,6 +233,7 @@ impl Note {
                 storage::atomic_write(&backup, text.as_bytes())?;
                 if let Ok(current) = current {
                     self.editor.load(current);
+                    self.edit_rev = self.edit_rev.wrapping_add(1);
                 }
                 self.dirty = false;
                 self.disk_stamp = stamp;
@@ -261,6 +263,7 @@ impl Note {
         let current = fs::read_to_string(&self.path)?;
         if self.disk_stamp != stamp && !self.dirty && current != self.editor.disk_text().as_ref() {
             self.editor.load(current.clone());
+            self.edit_rev = self.edit_rev.wrapping_add(1);
             unsafe {
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -282,6 +285,7 @@ impl Note {
         if let Ok(text) = fs::read_to_string(&self.path) {
             if text != self.editor.disk_text() {
                 self.editor.load(text);
+                self.edit_rev = self.edit_rev.wrapping_add(1);
                 self.image_click = None;
                 unsafe {
                     InvalidateRect(hwnd, null(), 0);
@@ -694,6 +698,7 @@ impl App {
             state_dirty,
             disk_stamp,
             image_click: None,
+            edit_rev: 0,
         };
         let note = Box::into_raw(Box::new(RefCell::new(note)));
         let hwnd = unsafe {
@@ -1033,6 +1038,7 @@ impl App {
                     let mut updated = text;
                     updated.replace_range(range, &value);
                     note.editor.load(updated);
+                    note.edit_rev = note.edit_rev.wrapping_add(1);
                     note.editor.select(0, false);
                     if preserve_mtime {
                         storage::atomic_write_preserving_mtime(
@@ -1054,15 +1060,16 @@ impl App {
             })
             .unwrap();
         }
-        let path = self.store.root.join(path);
-        let mut text = fs::read_to_string(&path)?;
+        let full = self.store.root.join(path);
+        let mut text = fs::read_to_string(&full)?;
         if let Some((range, value)) = tags::edit(&text, tags) {
             text.replace_range(range, &value);
             if preserve_mtime {
-                storage::atomic_write_preserving_mtime(&path, text.as_bytes())?;
+                storage::atomic_write_preserving_mtime(&full, text.as_bytes())?;
             } else {
-                storage::atomic_write(&path, text.as_bytes())?;
+                storage::atomic_write(&full, text.as_bytes())?;
             }
+            manager::invalidate_path(self.manager, path);
         }
         Ok(())
     }
@@ -1127,6 +1134,11 @@ impl App {
         Ok(())
     }
 
+    pub fn live_note_meta(&self, path: &Path) -> Option<(State, u64)> {
+        let &hwnd = self.notes.get(path)?;
+        with_note(hwnd, |note| (note.state, note.edit_rev))
+    }
+
     pub fn live_note_snapshot(&self, path: &Path) -> Option<(State, String)> {
         let &hwnd = self.notes.get(path)?;
         with_note(hwnd, |note| (note.state, note.editor.disk_text().into_owned()))
@@ -1149,6 +1161,7 @@ impl App {
                 if note.state.pinned != pinned {
                     note.state.pinned = pinned;
                     note.state_dirty = true;
+                    note.edit_rev = note.edit_rev.wrapping_add(1);
                 }
                 note.save_state(hwnd)?;
                 Ok::<_, io::Error>(note.state)
@@ -1162,6 +1175,7 @@ impl App {
         if state.pinned != pinned {
             state.pinned = pinned;
             self.store.save_state(path, state)?;
+            manager::invalidate_path(self.manager, path);
         }
         if let Some(stored) = self.store.states.get_mut(path) {
             stored.pinned = pinned;
@@ -1177,6 +1191,7 @@ impl App {
                 if note.state.color != color {
                     note.state.color = color;
                     note.state_dirty = true;
+                    note.edit_rev = note.edit_rev.wrapping_add(1);
                     unsafe {
                         InvalidateRect(hwnd, null(), 0);
                     }
@@ -1191,7 +1206,9 @@ impl App {
         let text = fs::read_to_string(self.store.root.join(path))?;
         let mut state = storage::state_from_text(&text).unwrap_or_default();
         state.color = color;
-        self.store.save_state(path, state)
+        self.store.save_state(path, state)?;
+        manager::invalidate_path(self.manager, path);
+        Ok(())
     }
 
     pub fn rename_or_remove_tag(&mut self, old_tag: &str, new_tag: Option<&str>) -> io::Result<()> {
@@ -1744,6 +1761,7 @@ fn update_note_color(hwnd: HWND, note: &mut Note, color: u32) {
     if note.state.color != color {
         note.state.color = color;
         note.state_dirty = true;
+        note.edit_rev = note.edit_rev.wrapping_add(1);
         unsafe {
             PostMessageW(note.controller, STATE_DIRTY, 0, 0);
             PostMessageW(note.controller, REFRESH_MANAGER, 0, 0);
@@ -2458,7 +2476,13 @@ fn position_caret(hwnd: HWND, note: &Note, (x, y, height): (i32, i32, i32)) {
 
 fn refresh_editor(hwnd: HWND, note: &mut Note, changed: bool, reveal: bool) {
     if changed {
+        note.edit_rev = note.edit_rev.wrapping_add(1);
         note.queue_save(hwnd);
+        if !note.controller.is_null() {
+            unsafe {
+                PostMessageW(note.controller, REFRESH_MANAGER, 0, 0);
+            }
+        }
     }
     if reveal
         && let Some((caret, total)) = with_layout(hwnd, note, |gdi, dc, ed| {

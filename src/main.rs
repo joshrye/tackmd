@@ -6,6 +6,7 @@ mod editor;
 mod icons;
 mod images;
 mod manager;
+mod search;
 mod storage;
 mod tags;
 mod win;
