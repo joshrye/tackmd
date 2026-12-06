@@ -165,6 +165,7 @@ struct Note {
     focused: bool,
     desktop: HWND,
     resistant: bool,
+    normal_taskbar: bool,
     pending_mode: bool,
     over_desktop: bool,
     dirty: bool,
@@ -173,7 +174,7 @@ struct Note {
 
 impl Note {
     fn protected(&self) -> bool {
-        self.state.mode != Mode::Normal || self.resistant
+        self.state.mode != Mode::Normal || self.resistant || !self.normal_taskbar
     }
     fn title_height(&self) -> i32 {
         scale(31, self.dpi)
@@ -626,6 +627,7 @@ impl App {
         state.visible = true;
         let mut editor = Editor::new(text);
         editor.select(tags::body_start(&editor.text), false);
+        let resistant = self.store.resistant || !self.store.normal_taskbar;
         let note = Note {
             controller: self.controller,
             path,
@@ -635,18 +637,18 @@ impl App {
             dpi,
             focused: false,
             desktop: null_mut(),
-            resistant: self.store.resistant,
+            resistant,
+            normal_taskbar: self.store.normal_taskbar,
             pending_mode: true,
             over_desktop: self.desktop_focused
-                && (state.mode == Mode::Desktop
-                    || state.mode == Mode::Normal && self.store.resistant),
+                && (state.mode == Mode::Desktop || state.mode == Mode::Normal && resistant),
             dirty: false,
             disk_stamp,
         };
         let note = Box::into_raw(Box::new(RefCell::new(note)));
         let hwnd = unsafe {
             CreateWindowExW(
-                extended_style(state.mode, self.store.resistant),
+                extended_style(state.mode, self.store.normal_taskbar),
                 NOTE_CLASS,
                 caption.as_ptr(),
                 WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
@@ -898,14 +900,20 @@ impl App {
         Ok(())
     }
 
-    pub fn configure(&mut self, root: PathBuf, resistant: bool) -> io::Result<()> {
+    pub fn configure(
+        &mut self,
+        root: PathBuf,
+        resistant: bool,
+        normal_taskbar: bool,
+    ) -> io::Result<()> {
+        let resistant = resistant || !normal_taskbar;
         if root != self.store.root {
             // Flush the old root before associating any windows with the new one.
             for &hwnd in self.notes.values() {
                 with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
             }
             self.save_state()?;
-            self.store.configure(root, resistant)?;
+            self.store.configure(root, resistant, normal_taskbar)?;
             for hwnd in std::mem::take(&mut self.notes).into_values() {
                 destroy_note(hwnd);
             }
@@ -919,10 +927,11 @@ impl App {
             self.restore_notes();
             manager::refresh_soon(self.manager);
         } else {
-            self.store.configure(root, resistant)?;
+            self.store.configure(root, resistant, normal_taskbar)?;
             for &hwnd in self.notes.values() {
                 with_note(hwnd, |note| {
                     note.resistant = resistant;
+                    note.normal_taskbar = normal_taskbar;
                     apply_mode(hwnd, note);
                 });
             }
@@ -1339,8 +1348,8 @@ unsafe extern "system" fn foreground_changed(
     });
 }
 
-fn extended_style(mode: Mode, resistant: bool) -> u32 {
-    if mode == Mode::Normal && !resistant {
+fn extended_style(mode: Mode, taskbar: bool) -> u32 {
+    if mode == Mode::Normal && taskbar {
         WS_EX_APPWINDOW
     } else {
         WS_EX_TOOLWINDOW
@@ -1460,7 +1469,7 @@ fn apply_mode(hwnd: HWND, note: &mut Note) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         let current = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         let next = (current & !(WS_EX_APPWINDOW | WS_EX_TOOLWINDOW))
-            | extended_style(note.state.mode, note.resistant);
+            | extended_style(note.state.mode, note.normal_taskbar);
         if current != next {
             let visible = IsWindowVisible(hwnd) != 0;
             if visible {
@@ -2611,5 +2620,15 @@ mod tests {
             DestroyWindow(hwnd);
             UnregisterClassW(class, hinstance);
         }
+    }
+
+    #[test]
+    fn normal_mode_extended_style_respects_taskbar_setting() {
+        assert_eq!(extended_style(Mode::Normal, true), WS_EX_APPWINDOW);
+        assert_eq!(extended_style(Mode::Normal, false), WS_EX_TOOLWINDOW);
+        assert_eq!(extended_style(Mode::Desktop, true), WS_EX_TOOLWINDOW);
+        assert_eq!(extended_style(Mode::Desktop, false), WS_EX_TOOLWINDOW);
+        assert_eq!(extended_style(Mode::Top, true), WS_EX_TOOLWINDOW);
+        assert_eq!(extended_style(Mode::Top, false), WS_EX_TOOLWINDOW);
     }
 }

@@ -60,6 +60,7 @@ pub struct Store {
     dir: PathBuf,
     pub states: BTreeMap<PathBuf, State>,
     pub resistant: bool,
+    pub normal_taskbar: bool,
 }
 
 fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
@@ -76,22 +77,34 @@ fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     }
 }
 
+fn parse_config(config: &str) -> (Option<PathBuf>, bool, bool) {
+    let root = config
+        .lines()
+        .find_map(|line| line.strip_prefix("root="))
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from);
+    let normal_taskbar = !config.lines().any(|line| line == "normal_taskbar=0");
+    let resistant = !normal_taskbar || config.lines().any(|line| line == "normal_resistant=1");
+    (root, resistant, normal_taskbar)
+}
+
 impl Store {
     pub fn open() -> io::Result<Self> {
         let dir = known_folder(&FOLDERID_LocalAppData)?.join("tackmd");
         fs::create_dir_all(&dir)?;
         let config = read_optional(&dir.join("config.ini"))?;
-        let root = match config.lines().find_map(|line| line.strip_prefix("root=")) {
-            Some(root) if !root.is_empty() => PathBuf::from(root),
-            _ => known_folder(&FOLDERID_Documents)?.join("tackmd"),
+        let (configured_root, resistant, normal_taskbar) = parse_config(&config);
+        let root = match configured_root {
+            Some(root) => root,
+            None => known_folder(&FOLDERID_Documents)?.join("tackmd"),
         };
         fs::create_dir_all(&root)?;
-        let resistant = config.lines().any(|line| line == "normal_resistant=1");
         let mut this = Self {
             root,
             dir,
             states: BTreeMap::new(),
             resistant,
+            normal_taskbar,
         };
         for path in note_files(&this.root)? {
             if let Ok(text) = fs::read_to_string(this.root.join(&path)) {
@@ -118,7 +131,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn configure(&mut self, root: PathBuf, resistant: bool) -> io::Result<()> {
+    pub fn configure(
+        &mut self,
+        root: PathBuf,
+        resistant: bool,
+        normal_taskbar: bool,
+    ) -> io::Result<()> {
+        let resistant = resistant || !normal_taskbar;
         if !root.is_absolute() || root.to_string_lossy().contains(['\r', '\n']) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -132,13 +151,15 @@ impl Store {
         atomic_write(
             &self.dir.join("config.ini"),
             format!(
-                "root={}\nnormal_resistant={}\n",
+                "root={}\nnormal_resistant={}\nnormal_taskbar={}\n",
                 root.display(),
-                u8::from(resistant)
+                u8::from(resistant),
+                u8::from(normal_taskbar),
             )
             .as_bytes(),
         )?;
         self.resistant = resistant;
+        self.normal_taskbar = normal_taskbar;
         if let Some(states) = states {
             self.root = root;
             self.states = states;
@@ -525,6 +546,7 @@ impl Store {
             root,
             states: BTreeMap::new(),
             resistant: false,
+            normal_taskbar: true,
         }
     }
 }
@@ -552,5 +574,37 @@ mod tests {
         assert!(updated.contains("color: #AABBCC\n"));
         assert!(updated.contains("tags: #work\n"));
         assert!(updated.ends_with("---\nBody\n"));
+    }
+
+    #[test]
+    fn config_roundtrip_defaults_normal_taskbar_on() {
+        let (root, resistant, normal_taskbar) =
+            parse_config("root=C:\\Notes\nnormal_resistant=1\n");
+        assert_eq!(root, Some(PathBuf::from("C:\\Notes")));
+        assert!(resistant);
+        assert!(normal_taskbar);
+
+        let dir = std::env::temp_dir().join(format!("tackmd-cfg-{}", std::process::id()));
+        let notes = dir.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        let mut store = Store {
+            root: notes.clone(),
+            dir: dir.clone(),
+            states: BTreeMap::new(),
+            resistant: false,
+            normal_taskbar: true,
+        };
+        store.configure(notes.clone(), false, false).unwrap();
+        let saved = fs::read_to_string(dir.join("config.ini")).unwrap();
+        assert_eq!(
+            parse_config(&saved),
+            (Some(notes), true, false),
+            "unexpected config.ini contents: {saved}"
+        );
+        assert_eq!(
+            parse_config("root=C:\\Notes\nnormal_taskbar=0\n"),
+            (Some(PathBuf::from("C:\\Notes")), true, false)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

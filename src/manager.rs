@@ -45,6 +45,7 @@ const VALUE: u16 = 120;
 const BROWSE: u16 = 121;
 const CHECK: u16 = 122;
 const LABEL: u16 = 123;
+const TASKBAR_CHECK: u16 = 124;
 
 pub fn register() -> io::Result<()> {
     for (class, proc) in [
@@ -670,11 +671,17 @@ fn execute(hwnd: HWND, command: u16) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SettingsOptions {
+    resistant: bool,
+    normal_taskbar: bool,
+}
+
 struct Form {
     initial: String,
     label: String,
-    resistant: Option<bool>,
-    result: Option<(String, bool)>,
+    options: Option<SettingsOptions>,
+    result: Option<(String, SettingsOptions)>,
     done: bool,
 }
 
@@ -683,12 +690,12 @@ fn form(
     title: &str,
     label: &str,
     initial: &str,
-    resistant: Option<bool>,
-) -> Option<(String, bool)> {
+    options: Option<SettingsOptions>,
+) -> Option<(String, SettingsOptions)> {
     let mut state = Box::new(RefCell::new(Form {
         initial: initial.to_owned(),
         label: label.to_owned(),
-        resistant,
+        options,
         result: None,
         done: false,
     }));
@@ -696,8 +703,8 @@ fn form(
         FORM,
         title,
         owner,
-        if resistant.is_some() { 520 } else { 360 },
-        if resistant.is_some() { 185 } else { 150 },
+        if options.is_some() { 520 } else { 360 },
+        if options.is_some() { 212 } else { 150 },
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
         (&mut *state as *mut RefCell<Form>).cast(),
     );
@@ -746,20 +753,34 @@ fn form(
 }
 
 pub fn settings(owner: HWND) {
-    let Some((root, resistant)) = with_app(|app| (app.store.root.clone(), app.store.resistant))
-    else {
+    let Some((root, resistant, normal_taskbar)) = with_app(|app| {
+        (
+            app.store.root.clone(),
+            app.store.resistant,
+            app.store.normal_taskbar,
+        )
+    }) else {
         return;
     };
-    let Some((value, resistant)) = form(
+    let Some((value, options)) = form(
         owner,
         "tackmd settings",
         "Note storage location",
         &root.to_string_lossy(),
-        Some(resistant),
+        Some(SettingsOptions {
+            resistant,
+            normal_taskbar,
+        }),
     ) else {
         return;
     };
-    if let Some(Err(err)) = with_app(|app| app.configure(PathBuf::from(value.trim()), resistant)) {
+    if let Some(Err(err)) = with_app(|app| {
+        app.configure(
+            PathBuf::from(value.trim()),
+            options.resistant,
+            options.normal_taskbar,
+        )
+    }) {
         error(owner, err);
     }
 }
@@ -785,17 +806,29 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     WS_EX_CLIENTEDGE,
                     VALUE,
                 );
-                if let Some(value) = state.resistant {
+                if let Some(options) = state.options {
                     button(
                         hwnd,
                         "Keep normal windows visible on Show Desktop",
                         CHECK,
                         BS_AUTOCHECKBOX as u32,
                     );
+                    button(
+                        hwnd,
+                        "Show taskbar icon in normal window mode",
+                        TASKBAR_CHECK,
+                        BS_AUTOCHECKBOX as u32,
+                    );
                     button(hwnd, "Browse…", BROWSE, 0);
                     unsafe {
-                        SendMessageW(item(hwnd, CHECK), BM_SETCHECK, usize::from(value), 0);
+                        SendMessageW(
+                            item(hwnd, TASKBAR_CHECK),
+                            BM_SETCHECK,
+                            usize::from(options.normal_taskbar),
+                            0,
+                        );
                     }
+                    sync_settings_checks(hwnd, options.resistant, options.normal_taskbar);
                 }
                 button(hwnd, "OK", IDOK as u16, BS_DEFPUSHBUTTON as u32);
                 button(hwnd, "Cancel", IDCANCEL as u16, 0);
@@ -809,13 +842,44 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 match wp as u16 {
                     value if value == IDOK as u16 => {
                         let value = text(item(hwnd, VALUE));
-                        let check =
-                            unsafe { SendMessageW(item(hwnd, CHECK), BM_GETCHECK, 0, 0) } == 1;
+                        let normal_taskbar =
+                            unsafe { SendMessageW(item(hwnd, TASKBAR_CHECK), BM_GETCHECK, 0, 0) }
+                                == 1;
+                        let resistant = !normal_taskbar
+                            || unsafe { SendMessageW(item(hwnd, CHECK), BM_GETCHECK, 0, 0) } == 1;
                         let mut state = state.borrow_mut();
-                        state.result = Some((value, check));
+                        state.result = Some((
+                            value,
+                            SettingsOptions {
+                                resistant,
+                                normal_taskbar,
+                            },
+                        ));
                         state.done = true;
                     }
                     value if value == IDCANCEL as u16 => state.borrow_mut().done = true,
+                    CHECK if (wp >> 16) as u16 == BN_CLICKED as u16 => {
+                        let checked =
+                            unsafe { SendMessageW(item(hwnd, CHECK), BM_GETCHECK, 0, 0) } == 1;
+                        if let Some(options) = &mut state.borrow_mut().options {
+                            options.resistant = checked;
+                        }
+                    }
+                    TASKBAR_CHECK if (wp >> 16) as u16 == BN_CLICKED as u16 => {
+                        let normal_taskbar =
+                            unsafe { SendMessageW(item(hwnd, TASKBAR_CHECK), BM_GETCHECK, 0, 0) }
+                                == 1;
+                        let resistant = {
+                            let mut state = state.borrow_mut();
+                            if let Some(options) = &mut state.options {
+                                options.normal_taskbar = normal_taskbar;
+                                options.resistant
+                            } else {
+                                true
+                            }
+                        };
+                        sync_settings_checks(hwnd, resistant, normal_taskbar);
+                    }
                     BROWSE => {
                         if let Some(path) = browse(
                             hwnd,
@@ -846,6 +910,22 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+fn sync_settings_checks(hwnd: HWND, resistant: bool, normal_taskbar: bool) {
+    let check = item(hwnd, CHECK);
+    if check.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(
+            check,
+            BM_SETCHECK,
+            usize::from(resistant || !normal_taskbar),
+            0,
+        );
+        EnableWindow(check, i32::from(normal_taskbar));
+    }
+}
+
 fn form_state(hwnd: HWND) -> Option<&'static RefCell<Form>> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Form>;
     unsafe { ptr.as_ref() }
@@ -868,6 +948,7 @@ fn form_layout(hwnd: HWND) {
     if settings {
         move_control(hwnd, BROWSE, rect.right - s(89), s(34), s(77), s(24));
         move_control(hwnd, CHECK, s(12), s(65), rect.right - s(24), s(23));
+        move_control(hwnd, TASKBAR_CHECK, s(12), s(91), rect.right - s(24), s(23));
     }
     move_control(
         hwnd,
@@ -922,5 +1003,83 @@ fn browse(owner: HWND, initial: &Path, label: &str) -> Option<PathBuf> {
             .position(|&value| value == 0)
             .unwrap_or(path.len());
         Some(PathBuf::from(OsString::from_wide(&path[..len])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+    #[test]
+    fn disabling_taskbar_icon_checks_and_grays_out_keep_visible() {
+        let class = w!("tackmd.FormTest");
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let spec = WNDCLASSW {
+            lpfnWndProc: Some(form_proc),
+            hInstance: hinstance,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&spec);
+        }
+        let mut state = Box::new(RefCell::new(Form {
+            initial: "C:\\Notes".to_owned(),
+            label: "Note storage location".to_owned(),
+            options: Some(SettingsOptions {
+                resistant: false,
+                normal_taskbar: false,
+            }),
+            result: None,
+            done: false,
+        }));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                class,
+                w!("Settings"),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                520,
+                212,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                (&mut *state as *mut RefCell<Form>).cast(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        unsafe {
+            let check = item(hwnd, CHECK);
+            let taskbar = item(hwnd, TASKBAR_CHECK);
+            assert_eq!(SendMessageW(taskbar, BM_GETCHECK, 0, 0), 0);
+            assert_eq!(SendMessageW(check, BM_GETCHECK, 0, 0), 1);
+            assert_eq!(IsWindowEnabled(check), 0);
+
+            SendMessageW(taskbar, BM_SETCHECK, 1, 0);
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                usize::from(TASKBAR_CHECK) | (usize::from(BN_CLICKED as u16) << 16),
+                taskbar as LPARAM,
+            );
+            assert_eq!(IsWindowEnabled(check), 1);
+            assert_eq!(SendMessageW(check, BM_GETCHECK, 0, 0), 0);
+
+            SendMessageW(taskbar, BM_SETCHECK, 0, 0);
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                usize::from(TASKBAR_CHECK) | (usize::from(BN_CLICKED as u16) << 16),
+                taskbar as LPARAM,
+            );
+            assert_eq!(IsWindowEnabled(check), 0);
+            assert_eq!(SendMessageW(check, BM_GETCHECK, 0, 0), 1);
+
+            DestroyWindow(hwnd);
+            UnregisterClassW(class, hinstance);
+        }
     }
 }
