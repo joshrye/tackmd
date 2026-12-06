@@ -1612,6 +1612,12 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         },
         WM_NCCALCSIZE => return 0,
+        WM_NCACTIVATE => {
+            if unsafe { IsIconic(hwnd) } == 0 {
+                return 1;
+            }
+        }
+        WM_NCPAINT => return 0,
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             if with_note(hwnd, |note| paint(hwnd, note)).is_some() {
@@ -2545,4 +2551,65 @@ fn insert_images(hwnd: HWND, note: &mut Note, markup: &str) {
         note.editor.select(note.editor.cursor + 1, false);
     }
     refresh_editor(hwnd, note, changed, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_change_does_not_paint_legacy_nonclient_border() {
+        let class = w!("tackmd.NoteTestNc");
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let _ = registration(class, Some(note_proc), CS_DBLCLKS);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class,
+                w!("Test"),
+                WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
+                0,
+                0,
+                120,
+                120,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let dc = GetWindowDC(hwnd);
+            assert!(!dc.is_null());
+            let fill = rgb(255, 246, 194);
+            let brush = CreateSolidBrush(fill);
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 120,
+                bottom: 120,
+            };
+            FillRect(dc, &rect, brush);
+            for (msg, wp, lp) in [
+                (WM_NCACTIVATE, 0, 0),
+                (WM_NCACTIVATE, 1, 0),
+                (WM_NCPAINT, 1, 0),
+            ] {
+                SendMessageW(hwnd, msg, wp, lp);
+                for (x, y) in [(0, 0), (1, 1), (3, 3), (119, 119)] {
+                    assert_eq!(
+                        GetPixel(dc, x, y),
+                        fill,
+                        "unexpected pixel at ({x}, {y}) after msg {msg:#x} wp={wp}"
+                    );
+                }
+            }
+            DeleteObject(brush);
+            ReleaseDC(hwnd, dc);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class, hinstance);
+        }
+    }
 }
