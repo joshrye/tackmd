@@ -1124,15 +1124,46 @@ impl App {
         Ok(())
     }
 
-    pub fn live_note_snapshot(&self, path: &Path) -> Option<(u32, Mode, String)> {
+    pub fn live_note_snapshot(&self, path: &Path) -> Option<(State, String)> {
         let &hwnd = self.notes.get(path)?;
-        with_note(hwnd, |note| {
-            (
-                note.state.color,
-                note.state.mode,
-                note.editor.disk_text().into_owned(),
-            )
-        })
+        with_note(hwnd, |note| (note.state, note.editor.disk_text().into_owned()))
+    }
+
+    pub fn is_pinned(&self, relative: &Path) -> bool {
+        if let Some(&hwnd) = self.notes.get(relative) {
+            return with_note(hwnd, |note| note.state.pinned).unwrap_or(false);
+        }
+        fs::read_to_string(self.store.root.join(relative))
+            .ok()
+            .and_then(|text| storage::state_from_text(&text))
+            .is_some_and(|state| state.pinned)
+    }
+
+    pub fn set_note_pinned(&mut self, path: &Path, pinned: bool) -> io::Result<()> {
+        if let Some(&hwnd) = self.notes.get(path) {
+            let state = with_note(hwnd, |note| {
+                note.save(hwnd)?;
+                if note.state.pinned != pinned {
+                    note.state.pinned = pinned;
+                    note.state_dirty = true;
+                }
+                note.save_state(hwnd)?;
+                Ok::<_, io::Error>(note.state)
+            })
+            .unwrap()?;
+            self.store.states.insert(path.to_owned(), state);
+            return Ok(());
+        }
+        let text = fs::read_to_string(self.store.root.join(path))?;
+        let mut state = storage::state_from_text(&text).unwrap_or_default();
+        if state.pinned != pinned {
+            state.pinned = pinned;
+            self.store.save_state(path, state)?;
+        }
+        if let Some(stored) = self.store.states.get_mut(path) {
+            stored.pinned = pinned;
+        }
+        Ok(())
     }
 
     pub fn set_note_color(&mut self, path: &Path, color: u32) -> io::Result<()> {
@@ -1163,7 +1194,7 @@ impl App {
     pub fn rename_or_remove_tag(&mut self, old_tag: &str, new_tag: Option<&str>) -> io::Result<()> {
         let paths = storage::note_files(&self.store.root)?;
         for path in paths {
-            let mut tags = if let Some((_, _, text)) = self.live_note_snapshot(&path) {
+            let mut tags = if let Some((_, text)) = self.live_note_snapshot(&path) {
                 tags::from_text(&text)
             } else {
                 storage::read_tags(&self.store.root.join(&path)).unwrap_or_default()
@@ -2833,6 +2864,7 @@ mod tests {
             h: 240,
             mode: Mode::Normal,
             visible: false,
+            pinned: false,
             color: storage::DEFAULT_CUSTOM_COLOR,
             opacity: 100,
         };
@@ -2961,6 +2993,90 @@ mod tests {
         assert_eq!(app.store.preview_lines, 6);
         let saved = fs::read_to_string(dir.join("config.ini")).unwrap();
         assert!(saved.contains("preview_lines=6\n"), "saved config: {saved}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinning_open_and_closed_notes_persists_without_scrambling_mtime() {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+
+        let dir = std::env::temp_dir().join(format!("tackmd-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let closed_path = dir.join("Closed.md");
+        let open_path = dir.join("Open.md");
+        fs::write(&closed_path, "Plain closed note without frontmatter").unwrap();
+        fs::write(
+            &open_path,
+            storage::update_frontmatter("Open note", State::default()),
+        )
+        .unwrap();
+
+        let set_mtime = |path: &Path, ticks: u64| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let ft = FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            unsafe {
+                assert_ne!(SetFileTime(file.as_raw_handle(), null(), null(), &ft), 0);
+            }
+        };
+        let t_closed = 133_700_000_000_000_000u64;
+        let t_open = 133_800_000_000_000_000u64;
+        set_mtime(&closed_path, t_closed);
+        set_mtime(&open_path, t_open);
+
+        let _ = registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS);
+        let mut app = App {
+            controller: null_mut(),
+            store: Store::temporary(dir.clone()),
+            manager: null_mut(),
+            notes: BTreeMap::new(),
+            watcher: None,
+            taskbar_created: 0,
+            state_dirty: false,
+            benchmark: None,
+            exit_pending: false,
+            foreground_hook: null_mut(),
+            desktop_focused: false,
+        };
+
+        let closed_rel = Path::new("Closed.md");
+        let open_rel = Path::new("Open.md");
+
+        assert!(!app.is_pinned(closed_rel));
+        app.set_note_pinned(closed_rel, true).unwrap();
+        assert!(app.is_pinned(closed_rel));
+        assert_eq!(
+            fs::metadata(&closed_path).unwrap().last_write_time(),
+            t_closed
+        );
+        assert!(
+            storage::state_from_text(&fs::read_to_string(&closed_path).unwrap())
+                .unwrap()
+                .pinned
+        );
+
+        app.show_note(open_rel, false).unwrap();
+        assert!(!app.is_pinned(open_rel));
+        app.set_note_pinned(open_rel, true).unwrap();
+        assert!(app.is_pinned(open_rel));
+        assert!(app.live_note_snapshot(open_rel).unwrap().0.pinned);
+        app.hide_note(open_rel, false).unwrap();
+        assert!(app.is_pinned(open_rel));
+        assert_eq!(fs::metadata(&open_path).unwrap().last_write_time(), t_open);
+
+        app.set_note_pinned(closed_rel, false).unwrap();
+        assert!(!app.is_pinned(closed_rel));
+        assert_eq!(
+            fs::metadata(&closed_path).unwrap().last_write_time(),
+            t_closed
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -460,6 +460,7 @@ struct NoteEntry {
     tags: Vec<String>,
     color: u32,
     open: bool,
+    pinned: bool,
     preview: String,
     body_lower: String,
     modified: Option<SystemTime>,
@@ -1187,14 +1188,16 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
             let (open, snapshot) = live.unwrap_or((false, None));
             let text = snapshot
                 .as_ref()
-                .map(|(_, _, body)| body.clone())
+                .map(|(_, body)| body.clone())
                 .or_else(|| fs::read_to_string(&full).ok())
                 .unwrap_or_default();
-            let color = snapshot
+            let note_state = snapshot
                 .as_ref()
-                .map(|(c, _, _)| *c)
-                .or_else(|| storage::state_from_text(&text).map(|s| s.color))
-                .unwrap_or(DEFAULT_CUSTOM_COLOR);
+                .map(|(s, _)| *s)
+                .or_else(|| storage::state_from_text(&text))
+                .unwrap_or_default();
+            let color = note_state.color;
+            let pinned = note_state.pinned;
             let tags = tags::from_text(&text);
             let preview = extract_preview(&text, preview_lines);
             let body_lower = extract_search_body(&text);
@@ -1213,6 +1216,7 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
                 tags,
                 color,
                 open,
+                pinned,
                 preview,
                 body_lower,
                 modified,
@@ -1338,7 +1342,7 @@ fn sort_visible(state: &mut Manager) {
     state.visible.sort_by(|&a, &b| {
         let na = &notes[a];
         let nb = &notes[b];
-        let ord = match sort {
+        let ord = nb.pinned.cmp(&na.pinned).then_with(|| match sort {
             SortOrder::Recent => nb.modified.cmp(&na.modified),
             SortOrder::NameAsc => na.title.to_lowercase().cmp(&nb.title.to_lowercase()),
             SortOrder::NameDesc => nb.title.to_lowercase().cmp(&na.title.to_lowercase()),
@@ -1346,7 +1350,7 @@ fn sort_visible(state: &mut Manager) {
                 .open
                 .cmp(&na.open)
                 .then_with(|| nb.modified.cmp(&na.modified)),
-        };
+        });
         ord.then_with(|| na.title.to_lowercase().cmp(&nb.title.to_lowercase()))
             .then_with(|| na.title.cmp(&nb.title))
     });
@@ -1359,8 +1363,16 @@ fn recompute_layout(hwnd: HWND) {
         return;
     }
 
-    let search_edit_rect =
-        with_manager(hwnd, |state| recompute_layout_for(state, rect.right, rect.bottom, dpi));
+    let search_edit_rect = with_manager(hwnd, |state| {
+        let edit_rect = recompute_layout_for(state, rect.right, rect.bottom, dpi);
+        if state.tracking_mouse && state.dragging_scroll.is_none() {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 } {
+                state.hover = hit_test(state, hwnd, pt.x, pt.y);
+            }
+        }
+        edit_rect
+    });
 
     if let Some(r) = search_edit_rect {
         move_control(hwnd, FILTER, r.left, r.top, r.right - r.left, r.bottom - r.top);
@@ -1811,7 +1823,7 @@ fn on_left_up(hwnd: HWND, x: i32, y: i32) {
             });
             populate(hwnd);
         }
-        Pending::TogglePin(path) => toggle_open(hwnd, &[path]),
+        Pending::TogglePin(path) => toggle_pinned(hwnd, &[path]),
     }
 }
 
@@ -1850,31 +1862,42 @@ fn select_card(state: &mut Manager, vis_idx: usize) {
 }
 
 fn on_left_double_click(hwnd: HWND, x: i32, y: i32) {
-    let path = with_manager(hwnd, |state| {
-        if let Some(HitTarget::Card(vis_idx)) = hit_test(state, hwnd, x, y) {
-            state
-                .visible
-                .get(vis_idx)
-                .map(|&idx| state.notes[idx].path.clone())
-        } else {
-            None
-        }
+    enum DoubleClick {
+        ForwardDown,
+        Open(PathBuf),
+        Ignore,
+    }
+
+    let action = with_manager(hwnd, |state| match hit_test(state, hwnd, x, y) {
+        Some(HitTarget::Card(vis_idx)) => state
+            .visible
+            .get(vis_idx)
+            .map_or(DoubleClick::Ignore, |&idx| {
+                DoubleClick::Open(state.notes[idx].path.clone())
+            }),
+        Some(HitTarget::CardPin(_)) => DoubleClick::ForwardDown,
+        _ => DoubleClick::Ignore,
     })
-    .flatten();
-    if let Some(path) = path {
-        let result = with_app(|app| app.show_note(&path, true))
-            .unwrap_or_else(|| Err(last_error()));
-        if let Err(err) = result {
-            error(hwnd, err);
-        } else {
-            refresh(hwnd, None);
+    .unwrap_or(DoubleClick::Ignore);
+
+    match action {
+        DoubleClick::ForwardDown => on_left_down(hwnd, x, y),
+        DoubleClick::Open(path) => {
+            let result = with_app(|app| app.show_note(&path, true))
+                .unwrap_or_else(|| Err(last_error()));
+            if let Err(err) = result {
+                error(hwnd, err);
+            } else {
+                refresh(hwnd, None);
+            }
         }
+        DoubleClick::Ignore => (),
     }
 }
 
 fn on_right_click(hwnd: HWND, x: i32, y: i32) {
     enum Context {
-        Card(Vec<PathBuf>, bool),
+        Card(Vec<PathBuf>, bool, bool),
         Tag(String, usize),
         None,
     }
@@ -1898,7 +1921,14 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
                             .find(|n| &n.path == p)
                             .is_some_and(|n| !n.open)
                     });
-                    return Context::Card(paths, any_closed);
+                    let any_unpinned = paths.iter().any(|p| {
+                        state
+                            .notes
+                            .iter()
+                            .find(|n| &n.path == p)
+                            .is_some_and(|n| !n.pinned)
+                    });
+                    return Context::Card(paths, any_closed, any_unpinned);
                 }
                 Context::None
             }
@@ -1921,12 +1951,12 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
     }
 
     match ctx {
-        Context::Card(paths, any_closed) => {
+        Context::Card(paths, any_closed, any_unpinned) => {
             recompute_layout(hwnd);
             unsafe {
                 InvalidateRect(hwnd, null(), 0);
             }
-            show_card_context_menu(hwnd, pt, &paths, any_closed);
+            show_card_context_menu(hwnd, pt, &paths, any_closed, any_unpinned);
         }
         Context::Tag(tag, count) => {
             show_tag_context_menu(hwnd, pt, &tag, count);
@@ -2164,6 +2194,22 @@ fn create_new_tag(hwnd: HWND) {
     }
 }
 
+fn toggle_pinned(hwnd: HWND, paths: &[PathBuf]) {
+    let result = with_app(|app| {
+        let any_unpinned = paths.iter().any(|p| !app.is_pinned(p));
+        for path in paths {
+            app.set_note_pinned(path, any_unpinned)?;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .unwrap_or_else(|| Err(last_error()));
+    if let Err(err) = result {
+        error(hwnd, err);
+    } else {
+        refresh(hwnd, None);
+    }
+}
+
 fn toggle_open(hwnd: HWND, paths: &[PathBuf]) {
     let result = with_app(|app| {
         let any_closed = paths.iter().any(|p| !app.is_open(p));
@@ -2351,11 +2397,18 @@ fn show_sort_menu(hwnd: HWND, pt: POINT) {
     populate(hwnd);
 }
 
-fn show_card_context_menu(hwnd: HWND, pt: POINT, paths: &[PathBuf], any_closed: bool) {
+fn show_card_context_menu(
+    hwnd: HWND,
+    pt: POINT,
+    paths: &[PathBuf],
+    any_closed: bool,
+    any_unpinned: bool,
+) {
     const CMD_SHOW: usize = 1;
-    const CMD_TAGS: usize = 2;
-    const CMD_RENAME: usize = 3;
-    const CMD_DELETE: usize = 4;
+    const CMD_PIN: usize = 2;
+    const CMD_TAGS: usize = 3;
+    const CMD_RENAME: usize = 4;
+    const CMD_DELETE: usize = 5;
     const CMD_THEME_BASE: usize = 50;
     const CMD_CUSTOM: usize = 57;
 
@@ -2390,7 +2443,19 @@ fn show_card_context_menu(hwnd: HWND, pt: POINT, paths: &[PathBuf], any_closed: 
         } else {
             "Hide selected"
         };
+        let pin_label = if paths.len() == 1 {
+            if any_unpinned {
+                "Pin"
+            } else {
+                "Unpin"
+            }
+        } else if any_unpinned {
+            "Pin selected"
+        } else {
+            "Unpin selected"
+        };
         let open_w = wide(open_label);
+        let pin_w = wide(pin_label);
         let tags_w = wide("Edit tags\u{2026}");
         let rename_w = wide("Rename\u{2026}");
         let color_w = wide("Color");
@@ -2401,6 +2466,7 @@ fn show_card_context_menu(hwnd: HWND, pt: POINT, paths: &[PathBuf], any_closed: 
         });
 
         AppendMenuW(menu, MF_STRING, CMD_SHOW, open_w.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_PIN, pin_w.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_TAGS, tags_w.as_ptr());
         if paths.len() == 1 {
             AppendMenuW(menu, MF_STRING, CMD_RENAME, rename_w.as_ptr());
@@ -2426,6 +2492,7 @@ fn show_card_context_menu(hwnd: HWND, pt: POINT, paths: &[PathBuf], any_closed: 
 
     match cmd {
         CMD_SHOW => toggle_open(hwnd, paths),
+        CMD_PIN => toggle_pinned(hwnd, paths),
         CMD_TAGS => edit_note_tags(hwnd, paths),
         CMD_RENAME if paths.len() == 1 => rename_note(hwnd, &paths[0]),
         CMD_THEME_BASE..=56 => {
@@ -3161,8 +3228,8 @@ fn render_manager(
                     DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
 
-                // Card Pushpin (open/closed state)
-                let (pin_glyph, pin_color) = if note.open {
+                // Card Pushpin (pinned/unpinned state)
+                let (pin_glyph, pin_color) = if note.pinned {
                     (
                         '\u{E840}',
                         if dark_card {
@@ -5800,6 +5867,7 @@ mod tests {
                 tags: vec!["work".to_owned(), "important".to_owned()],
                 color: rgb(252, 217, 102),
                 open: true,
+                pinned: true,
                 preview: "Quick reminder to check the build specs and upload the latest build to staging.".to_owned(),
                 body_lower: String::new(),
                 modified: None,
@@ -5811,6 +5879,7 @@ mod tests {
                 tags: vec!["scratchpad".to_owned()],
                 color: rgb(146, 206, 250),
                 open: false,
+                pinned: false,
                 preview: "Refining the backend parser logic. Need to test with edge cases.".to_owned(),
                 body_lower: String::new(),
                 modified: None,
@@ -5822,6 +5891,7 @@ mod tests {
                 tags: vec!["work".to_owned(), "urgent".to_owned()],
                 color: rgb(252, 134, 132),
                 open: false,
+                pinned: false,
                 preview: "Review feedback from the dev lead and prepare the sprint demo.".to_owned(),
                 body_lower: String::new(),
                 modified: None,
@@ -5833,6 +5903,7 @@ mod tests {
                 tags: Vec::new(),
                 color: rgb(164, 240, 146),
                 open: false,
+                pinned: false,
                 preview: "Milk, Bread, Eggs, Coffee, Fruit, Olive Oil".to_owned(),
                 body_lower: String::new(),
                 modified: None,
@@ -5844,6 +5915,7 @@ mod tests {
                 tags: Vec::new(),
                 color: rgb(252, 196, 128),
                 open: false,
+                pinned: false,
                 preview: "UI grid layouts, tag colors, GDI rendering optimizations and smooth scrolling".to_owned(),
                 body_lower: String::new(),
                 modified: None,
@@ -6091,6 +6163,7 @@ mod tests {
                 tags: Vec::new(),
                 color: DEFAULT_CUSTOM_COLOR,
                 open: true,
+                pinned: false,
                 preview: String::new(),
                 body_lower: String::new(),
                 modified: Some(t1),
@@ -6102,6 +6175,7 @@ mod tests {
                 tags: Vec::new(),
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
+                pinned: false,
                 preview: String::new(),
                 body_lower: String::new(),
                 modified: Some(t3),
@@ -6113,6 +6187,7 @@ mod tests {
                 tags: Vec::new(),
                 color: DEFAULT_CUSTOM_COLOR,
                 open: true,
+                pinned: false,
                 preview: String::new(),
                 body_lower: String::new(),
                 modified: Some(t2),
@@ -6124,6 +6199,7 @@ mod tests {
                 tags: Vec::new(),
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
+                pinned: false,
                 preview: String::new(),
                 body_lower: String::new(),
                 modified: Some(t2),
@@ -6151,6 +6227,90 @@ mod tests {
         state.sort = SortOrder::OpenFirst;
         sort_visible(&mut state);
         assert_eq!(titles(&state), vec!["Gamma", "Beta", "alpha", "Delta"]);
+    }
+
+    #[test]
+    fn sort_visible_groups_pinned_notes_at_start_preserving_sort_order() {
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_760_000_100);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_760_000_200);
+        let t3 = UNIX_EPOCH + Duration::from_secs(1_760_000_300);
+        let t4 = UNIX_EPOCH + Duration::from_secs(1_760_000_400);
+        let mut state = Manager::default();
+        state.notes = vec![
+            NoteEntry {
+                path: PathBuf::from("Zeta.md"),
+                title: "Zeta".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: false,
+                pinned: true,
+                preview: String::new(),
+                body_lower: String::new(),
+                modified: Some(t1),
+                timestamp: String::new(),
+            },
+            NoteEntry {
+                path: PathBuf::from("Alpha.md"),
+                title: "Alpha".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: true,
+                pinned: false,
+                preview: String::new(),
+                body_lower: String::new(),
+                modified: Some(t4),
+                timestamp: String::new(),
+            },
+            NoteEntry {
+                path: PathBuf::from("Beta.md"),
+                title: "Beta".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: true,
+                pinned: true,
+                preview: String::new(),
+                body_lower: String::new(),
+                modified: Some(t2),
+                timestamp: String::new(),
+            },
+            NoteEntry {
+                path: PathBuf::from("Gamma.md"),
+                title: "Gamma".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: false,
+                pinned: false,
+                preview: String::new(),
+                body_lower: String::new(),
+                modified: Some(t3),
+                timestamp: String::new(),
+            },
+        ];
+        state.visible = vec![0, 1, 2, 3];
+
+        fn titles(s: &Manager) -> Vec<&str> {
+            s.visible.iter().map(|&i| s.notes[i].title.as_str()).collect()
+        }
+
+        // Pinned notes (Beta, Zeta) are grouped at start; within pinned & unpinned, Recent applies.
+        state.sort = SortOrder::Recent;
+        sort_visible(&mut state);
+        assert_eq!(titles(&state), vec!["Beta", "Zeta", "Alpha", "Gamma"]);
+
+        // Within pinned & unpinned, NameAsc applies.
+        state.sort = SortOrder::NameAsc;
+        sort_visible(&mut state);
+        assert_eq!(titles(&state), vec!["Beta", "Zeta", "Alpha", "Gamma"]);
+
+        // Within pinned & unpinned, NameDesc applies.
+        state.sort = SortOrder::NameDesc;
+        sort_visible(&mut state);
+        assert_eq!(titles(&state), vec!["Zeta", "Beta", "Gamma", "Alpha"]);
+
+        // Within pinned & unpinned, OpenFirst applies (even though Alpha is open, closed pinned Zeta stays ahead of Alpha).
+        state.sort = SortOrder::OpenFirst;
+        sort_visible(&mut state);
+        assert_eq!(titles(&state), vec!["Beta", "Zeta", "Alpha", "Gamma"]);
     }
 
     #[test]
@@ -6296,6 +6456,7 @@ mod tests {
             tags: vec!["work".to_owned()],
             color: DEFAULT_CUSTOM_COLOR,
             open: false,
+            pinned: false,
             preview: extract_preview(&raw, 0),
             body_lower: extract_search_body(&raw),
             modified: None,
@@ -6332,6 +6493,7 @@ mod tests {
                 tags: vec!["work".to_owned()],
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
+                pinned: false,
                 preview: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two.".to_owned(),
                 body_lower: String::new(),
                 modified: None,
@@ -6343,6 +6505,7 @@ mod tests {
                 tags: Vec::new(),
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
+                pinned: false,
                 preview: "Short line".to_owned(),
                 body_lower: String::new(),
                 modified: None,
@@ -6354,6 +6517,7 @@ mod tests {
                 tags: Vec::new(),
                 color: DEFAULT_CUSTOM_COLOR,
                 open: false,
+                pinned: false,
                 preview: String::new(),
                 body_lower: String::new(),
                 modified: None,

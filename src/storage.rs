@@ -42,6 +42,7 @@ pub struct State {
     pub h: i32,
     pub mode: Mode,
     pub visible: bool,
+    pub pinned: bool,
     pub color: u32,
     pub opacity: u8,
 }
@@ -55,6 +56,7 @@ impl Default for State {
             h: 240,
             mode: Mode::Normal,
             visible: false,
+            pinned: false,
             color: DEFAULT_CUSTOM_COLOR,
             opacity: 100,
         }
@@ -268,6 +270,7 @@ pub fn state_from_text(text: &str) -> Option<State> {
                 }
             }
             "visible" => state.visible = matches!(value, "true" | "1"),
+            "pinned" => state.pinned = matches!(value, "true" | "1"),
             "opacity" => state.opacity = value.parse::<u8>().ok()?.clamp(MIN_OPACITY, 100),
             "color" => state.color = parse_color(value)?,
             _ => continue,
@@ -310,6 +313,10 @@ pub fn update_frontmatter_with_ending(text: &str, state: State, ending: &str) ->
         state.opacity,
         color,
     );
+    if state.pinned {
+        block.push_str(ending);
+        block.push_str("pinned: true");
+    }
     if !tags.is_empty() {
         block.push_str(ending);
         block.push_str("tags: ");
@@ -650,10 +657,11 @@ mod tests {
 
     #[test]
     fn frontmatter_state_roundtrip() {
-        let text = "---\nx: 10\ny: 20\nwidth: 300\nheight: 240\nmode: desktop\nvisible: true\nopacity: 65\ncolor: #123456\ntags: #work\n---\nBody\n";
+        let text = "---\nx: 10\ny: 20\nwidth: 300\nheight: 240\nmode: desktop\nvisible: true\npinned: true\nopacity: 65\ncolor: #123456\ntags: #work\n---\nBody\n";
         let state = state_from_text(text).unwrap();
         assert_eq!(state.x, 10);
         assert!(state.mode == Mode::Desktop);
+        assert!(state.pinned);
         assert_eq!(state.color, crate::win::rgb(0x12, 0x34, 0x56));
         assert_eq!(state.opacity, 65);
         let updated = update_frontmatter(
@@ -664,9 +672,20 @@ mod tests {
             },
         );
         assert!(updated.starts_with("---\nx: 10\ny: 20\n"));
+        assert!(updated.contains("pinned: true\n"));
         assert!(updated.contains("color: #AABBCC\n"));
         assert!(updated.contains("tags: #work\n"));
         assert!(updated.ends_with("---\nBody\n"));
+
+        let unpinned = update_frontmatter(
+            &updated,
+            State {
+                pinned: false,
+                ..state
+            },
+        );
+        assert!(!unpinned.contains("pinned:"));
+        assert!(!state_from_text(&unpinned).unwrap().pinned);
     }
 
     #[test]
@@ -743,6 +762,7 @@ mod tests {
             h: 240,
             mode: Mode::Normal,
             visible: false,
+            pinned: false,
             color: DEFAULT_CUSTOM_COLOR,
             opacity: 100,
         };
