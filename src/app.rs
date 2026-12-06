@@ -3211,13 +3211,21 @@ mod tests {
         })
         .unwrap();
 
-        // 4. Double click (WM_LBUTTONDOWN followed by WM_LBUTTONDBLCLK at same coords) opens viewer!
+        // 4. Single-clicking an image with existing alt text places cursor at the end (`![a|]`).
         assert!(click_action(hwnd, packed(hit_pt.x, hit_pt.y), false).is_none());
+        with_note(hwnd, |note| {
+            assert_eq!(note.editor.cursor, 3);
+            assert_eq!(note.editor.anchor, 3);
+            assert!(note.image_click.is_some());
+        })
+        .unwrap();
+
+        // 5. Double click (WM_LBUTTONDOWN followed by WM_LBUTTONDBLCLK at same coords) opens viewer!
         let dbl = click_action(hwnd, packed(hit_pt.x, hit_pt.y), true);
         assert_eq!(dbl, Some(wide(dir.join(".assets/pic.png"))));
         with_note(hwnd, |note| {
-            assert_eq!(note.editor.cursor, 2);
-            assert_eq!(note.editor.anchor, 2);
+            assert_eq!(note.editor.cursor, 3);
+            assert_eq!(note.editor.anchor, 3);
             assert!(note.image_click.is_none());
         })
         .unwrap();

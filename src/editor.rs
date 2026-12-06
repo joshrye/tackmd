@@ -1109,7 +1109,10 @@ impl Layout {
                 action
             };
             let range = run.span.range();
-            if flags & (IMAGE | CHECK | BULLET) != 0 {
+            if flags & IMAGE != 0 {
+                return (range.end, action);
+            }
+            if flags & (CHECK | BULLET) != 0 {
                 return (range.start, action);
             }
             unsafe {
@@ -1407,6 +1410,7 @@ mod tests {
             },
         );
         let first_rect = layout.runs[0].rect;
+        let second_rect = layout.runs[1].rect;
         let hit = layout.hit(
             dc,
             &ed,
@@ -1417,6 +1421,23 @@ mod tests {
         );
         assert_eq!(hit.0, 2);
         assert!(matches!(hit.1, Action::Image(ref r) if &ed.text[r.clone()] == ".assets/pic.png"));
+
+        let second_hit = layout.hit(
+            dc,
+            &ed,
+            &mut fonts,
+            96,
+            (second_rect.left + second_rect.right) / 2,
+            (second_rect.top + second_rect.bottom) / 2,
+        );
+        assert_eq!(second_hit.0, 26);
+        assert!(
+            matches!(second_hit.1, Action::Image(ref r) if &ed.text[r.clone()] == ".assets/cat.png")
+        );
+
+        ed.select(second_hit.0, false);
+        assert!(ed.insert("s"));
+        assert!(ed.text.contains("\n![cats](.assets/cat.png)\n"));
 
         ed.select(hit.0, false);
         assert!(ed.insert("dog"));
