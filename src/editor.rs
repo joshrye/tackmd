@@ -55,6 +55,7 @@ pub struct Editor {
     pub scroll: i32,
     pub dragging: bool,
     pub high_surrogate: u16,
+    prefix: String,
     crlf: bool,
     bom: bool,
 }
@@ -78,10 +79,10 @@ impl Editor {
     }
 
     pub fn load(&mut self, mut text: String) {
-        self.bom = text.starts_with('\u{feff}');
-        if self.bom {
-            text.drain(..3);
-        }
+        let body_start = crate::tags::body_start(&text);
+        self.prefix = text[..body_start].to_owned();
+        text.drain(..body_start);
+        self.bom = false;
         self.crlf = text.contains("\r\n");
         if self.crlf {
             text = text.replace("\r\n", "\n");
@@ -96,16 +97,16 @@ impl Editor {
     }
 
     pub fn disk_text(&self) -> std::borrow::Cow<'_, str> {
-        let mut text = if self.crlf {
+        let body = if self.crlf {
             self.text.replace('\n', "\r\n")
-        } else if self.bom {
-            self.text.clone()
         } else {
-            return self.text.as_str().into();
+            self.text.clone()
         };
-        if self.bom {
-            text.insert(0, '\u{feff}');
+        if self.prefix.is_empty() {
+            return body.into();
         }
+        let mut text = self.prefix.clone();
+        text.push_str(&body);
         text.into()
     }
 
@@ -1324,6 +1325,13 @@ pub fn draw_text(dc: HDC, font: HFONT, text: &str, mut rect: RECT, color: u32, f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frontmatter_is_hidden_from_editor_text() {
+        let editor = Editor::new("---\nx: 10\ncolor: #FFF6C2\n---\nBody".to_owned());
+        assert_eq!(editor.text, "Body");
+        assert_eq!(editor.disk_text(), "---\nx: 10\ncolor: #FFF6C2\n---\nBody");
+    }
 
     #[test]
     fn custom_palette_adapts_contrast() {

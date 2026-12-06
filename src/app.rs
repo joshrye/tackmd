@@ -932,24 +932,15 @@ impl App {
             return with_note(hwnd, |note| {
                 note.save(hwnd)?;
                 note.reload(hwnd);
-                if let Some((range, value)) = tags::edit(&note.editor.text, tags) {
-                    let adjusted = |position: usize| {
-                        if position < range.start {
-                            position
-                        } else if position >= range.end {
-                            position - range.len() + value.len()
-                        } else {
-                            range.start + value.len()
-                        }
-                    };
-                    let cursor = adjusted(note.editor.cursor);
-                    let anchor = adjusted(note.editor.anchor);
-                    if note.editor.replace(range, &value) {
-                        note.editor.select(anchor, false);
-                        note.editor.select(cursor, true);
-                        refresh_editor(hwnd, note, true, false);
-                        note.save(hwnd)?;
-                    }
+                let text = note.editor.disk_text().into_owned();
+                if let Some((range, value)) = tags::edit(&text, tags) {
+                    let mut updated = text;
+                    updated.replace_range(range, &value);
+                    note.editor.load(updated);
+                    note.editor.select(0, false);
+                    note.dirty = true;
+                    refresh_editor(hwnd, note, true, false);
+                    note.save(hwnd)?;
                 }
                 Ok(())
             })

@@ -25,7 +25,7 @@ pub enum Mode {
     Top,
 }
 
-pub const DEFAULT_CUSTOM_COLOR: u32 = crate::win::rgb(62, 66, 72);
+pub const DEFAULT_CUSTOM_COLOR: u32 = crate::win::rgb(255, 246, 194);
 pub const MIN_OPACITY: u8 = 20;
 
 #[derive(Clone, Copy)]
