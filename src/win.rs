@@ -13,7 +13,7 @@ pub fn scale(value: i32, dpi: u32) -> i32 {
     (value * dpi as i32 + 48) / 96
 }
 
-pub fn rgb(r: u32, g: u32, b: u32) -> u32 {
+pub const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | g << 8 | b << 16
 }
 

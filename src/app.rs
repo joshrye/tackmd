@@ -1,8 +1,9 @@
 use crate::{
+    appearance,
     editor::{self, *},
     images::{self, Images},
     manager,
-    storage::{self, Mode, State, Store, Watcher},
+    storage::{self, MIN_OPACITY, Mode, State, Store, Watcher},
     tags,
     win::*,
 };
@@ -309,6 +310,7 @@ fn registration(class: *const u16, procedure: WNDPROC, style: u32) -> io::Result
 fn start() -> io::Result<()> {
     registration(CONTROL_CLASS, Some(controller_proc), 0)?;
     registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS)?;
+    appearance::register()?;
     manager::register()?;
     let benchmark = match std::env::args_os()
         .nth(1)
@@ -1028,6 +1030,7 @@ fn on_monitor(state: State) -> bool {
 }
 
 fn destroy_note(hwnd: HWND) {
+    appearance::close_for(hwnd);
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<Note>;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1481,7 +1484,59 @@ fn apply_mode(hwnd: HWND, note: &mut Note) {
         }
         InvalidateRect(hwnd, null(), 0);
     }
+    apply_opacity(hwnd, note.state.opacity, false);
     note.pending_mode = false;
+}
+
+fn apply_opacity(hwnd: HWND, opacity: u8, keep_layered: bool) {
+    let opacity = opacity.clamp(MIN_OPACITY, 100);
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if opacity >= 100 && !keep_layered {
+            if ex & WS_EX_LAYERED != 0 {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
+            }
+        } else {
+            if ex & WS_EX_LAYERED == 0 {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
+            }
+            let alpha = ((u32::from(opacity) * 255 + 50) / 100).clamp(1, 255) as u8;
+            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        }
+    }
+}
+
+pub fn set_note_theme(hwnd: HWND, theme: u8) {
+    with_note(hwnd, |note| {
+        note.state.theme = theme.min(7);
+        unsafe {
+            PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+            InvalidateRect(hwnd, null(), 0);
+        }
+    });
+}
+
+pub fn set_note_custom_color(hwnd: HWND, color: u32) {
+    with_note(hwnd, |note| {
+        note.state.custom_color = color & 0x00ff_ffff;
+        note.state.theme = 7;
+        unsafe {
+            PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+            InvalidateRect(hwnd, null(), 0);
+        }
+    });
+}
+
+pub fn set_note_opacity(hwnd: HWND, opacity: u8, commit: bool) {
+    with_note(hwnd, |note| {
+        note.state.opacity = opacity.clamp(MIN_OPACITY, 100);
+        apply_opacity(hwnd, note.state.opacity, !commit);
+        if commit {
+            unsafe {
+                PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+            }
+        }
+    });
 }
 
 fn capture(hwnd: HWND, note: &mut Note) {
@@ -1906,7 +1961,7 @@ fn hit_chrome(hwnd: HWND, note: &Note, lp: LPARAM) -> u32 {
             return HTRIGHT;
         }
     }
-    if pt.y < note.title_height() && pt.x < rect.right - scale(65, note.dpi) {
+    if pt.y < note.title_height() && pt.x < rect.right - scale(94, note.dpi) {
         HTCAPTION
     } else {
         HTCLIENT
@@ -1938,7 +1993,7 @@ fn paint(hwnd: HWND, note: &mut Note) {
         let dc = buffer.map_or(target, |(dc, _)| dc);
         let saved = unsafe { SaveDC(dc) };
         let rect = client_rect(hwnd);
-        let palette = Palette::theme(note.state.theme);
+        let palette = Palette::for_note(note.state.theme, note.state.custom_color);
         let top = note.title_height();
         brushes.fill(dc, clip, palette.paper);
         if clip.top < top {
@@ -1949,7 +2004,7 @@ fn paint(hwnd: HWND, note: &mut Note) {
             brushes.fill(dc, title_rect, palette.title);
             let label_rect = RECT {
                 left: scale(12, note.dpi),
-                right: rect.right - scale(69, note.dpi),
+                right: rect.right - scale(98, note.dpi),
                 ..title_rect
             };
             let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
@@ -1961,6 +2016,43 @@ fn paint(hwnd: HWND, note: &mut Note) {
                 palette.text,
                 flags,
             );
+            let color_left = rect.right - scale(93, note.dpi);
+            let cy = (title_rect.top + title_rect.bottom) / 2;
+            let dot_cx = color_left + scale(10, note.dpi);
+            let dot_r = scale(5, note.dpi);
+            unsafe {
+                SelectObject(dc, GetStockObject(DC_PEN));
+                SetDCPenColor(dc, palette.muted);
+                SelectObject(dc, brushes.brush(palette.paper));
+                Ellipse(
+                    dc,
+                    dot_cx - dot_r,
+                    cy - dot_r,
+                    dot_cx + dot_r,
+                    cy + dot_r,
+                );
+                let arrow_x = color_left + scale(18, note.dpi);
+                let arrow_w = scale(6, note.dpi);
+                let arrow_h = scale(3, note.dpi);
+                let arrow_top = cy - arrow_h / 2;
+                let points = [
+                    POINT {
+                        x: arrow_x,
+                        y: arrow_top,
+                    },
+                    POINT {
+                        x: arrow_x + arrow_w,
+                        y: arrow_top,
+                    },
+                    POINT {
+                        x: arrow_x + arrow_w / 2,
+                        y: arrow_top + arrow_h,
+                    },
+                ];
+                SetDCPenColor(dc, palette.text);
+                SelectObject(dc, brushes.brush(palette.text));
+                Polygon(dc, points.as_ptr(), points.len() as i32);
+            }
             let pin = match note.state.mode {
                 Mode::Desktop => "↓",
                 Mode::Normal => "◇",
@@ -2188,13 +2280,15 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
     let (x, y) = point(lp);
     let mut follow = None;
     let mut focus = false;
+    let mut open_appearance = None;
     with_note(hwnd, |note| {
         if y < note.title_height() {
-            if x >= client_rect(hwnd).right - scale(35, note.dpi) {
+            let right = client_rect(hwnd).right;
+            if x >= right - scale(35, note.dpi) {
                 unsafe {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
-            } else {
+            } else if x >= right - scale(64, note.dpi) {
                 let mut location = POINT {
                     x,
                     y: note.title_height(),
@@ -2203,6 +2297,31 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
                     ClientToScreen(hwnd, &mut location);
                     PostMessageW(hwnd, CONTEXT, 1, packed(location.x, location.y));
                 }
+            } else if x >= right - scale(93, note.dpi) {
+                let mut top_left = POINT {
+                    x: right - scale(93, note.dpi),
+                    y: 0,
+                };
+                let mut bottom_right = POINT {
+                    x: right - scale(64, note.dpi),
+                    y: note.title_height(),
+                };
+                unsafe {
+                    ClientToScreen(hwnd, &mut top_left);
+                    ClientToScreen(hwnd, &mut bottom_right);
+                }
+                open_appearance = Some((
+                    note.dpi,
+                    RECT {
+                        left: top_left.x,
+                        top: top_left.y,
+                        right: bottom_right.x,
+                        bottom: bottom_right.y,
+                    },
+                    note.state.theme,
+                    note.state.custom_color,
+                    note.state.opacity,
+                ));
             }
             return;
         }
@@ -2262,6 +2381,12 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
         }
         refresh_editor(hwnd, note, false, true);
     });
+    if let Some((dpi, anchor, theme, custom_color, opacity)) = open_appearance {
+        if !appearance::was_recently_closed(hwnd) {
+            appearance::open(hwnd, dpi, anchor, theme, custom_color, opacity);
+        }
+        return;
+    }
     if focus {
         unsafe {
             SetFocus(hwnd);
@@ -2329,6 +2454,8 @@ fn note_context(hwnd: HWND, x: i32, y: i32, pin_only: bool) {
             (53, "Pink", theme_check(3)),
             (54, "Green", theme_check(4)),
             (55, "Blue", theme_check(5)),
+            (56, "Purple", theme_check(6)),
+            (57, "Custom...", theme_check(7)),
             (0, "", MF_SEPARATOR),
             (60, "Hide note", 0),
         ]);
@@ -2337,6 +2464,14 @@ fn note_context(hwnd: HWND, x: i32, y: i32, pin_only: bool) {
 }
 
 fn note_command(hwnd: HWND, command: u32) {
+    if command == 57 {
+        if let Some(initial) = with_note(hwnd, |note| note.state.custom_color)
+            && let Some(color) = appearance::pick_custom_color(hwnd, initial)
+        {
+            set_note_custom_color(hwnd, color);
+        }
+        return;
+    }
     report(
         hwnd,
         with_note(hwnd, |note| {
@@ -2359,7 +2494,7 @@ fn note_command(hwnd: HWND, command: u32) {
                     }
                     return Ok(());
                 }
-                THEME..=55 => {
+                THEME..=56 => {
                     note.state.theme = (command - THEME) as u8;
                     unsafe {
                         PostMessageW(note.controller, STATE_DIRTY, 0, 0);

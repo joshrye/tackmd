@@ -586,6 +586,58 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn for_note(id: u8, custom_color: u32) -> Self {
+        if id == 7 {
+            return Self::custom(custom_color);
+        }
+        Self::theme(id)
+    }
+
+    pub fn custom(color: u32) -> Self {
+        let color = color & 0x00ff_ffff;
+        let r = color & 0xff;
+        let g = (color >> 8) & 0xff;
+        let b = (color >> 16) & 0xff;
+        let luma = (299 * r + 587 * g + 114 * b) / 1000;
+        if luma < 128 {
+            let default_selection = rgb(62, 81, 110);
+            let close = (r as i32 - 62).abs() + (g as i32 - 81).abs() + (b as i32 - 110).abs() < 60;
+            Self {
+                paper: color,
+                title: mix_color(color, rgb(255, 255, 255), 24),
+                code: mix_color(color, rgb(255, 255, 255), 36),
+                text: rgb(239, 240, 243),
+                muted: rgb(182, 186, 195),
+                ink: rgb(146, 205, 255),
+                selection: if close {
+                    mix_color(color, rgb(255, 255, 255), 64)
+                } else {
+                    default_selection
+                },
+            }
+        } else {
+            let default_selection = rgb(180, 213, 248);
+            let close = (r as i32 - 180).abs() + (g as i32 - 213).abs() + (b as i32 - 248).abs() < 60;
+            Self {
+                paper: color,
+                title: mix_color(color, rgb(0, 0, 0), 22),
+                code: mix_color(color, rgb(0, 0, 0), 14),
+                text: rgb(41, 41, 40),
+                muted: rgb(83, 84, 81),
+                ink: if r < 80 && g < 110 && b > 140 {
+                    rgb(15, 42, 92)
+                } else {
+                    rgb(23, 76, 147)
+                },
+                selection: if close {
+                    mix_color(color, rgb(0, 0, 0), 42)
+                } else {
+                    default_selection
+                },
+            }
+        }
+    }
+
     pub fn theme(id: u8) -> Self {
         let (paper, title, code) = match id {
             1 => (rgb(247, 247, 246), rgb(228, 230, 232), rgb(232, 233, 235)),
@@ -593,6 +645,7 @@ impl Palette {
             3 => (rgb(253, 230, 237), rgb(244, 201, 217), rgb(248, 211, 224)),
             4 => (rgb(229, 245, 224), rgb(207, 231, 200), rgb(214, 235, 208)),
             5 => (rgb(229, 239, 253), rgb(203, 221, 247), rgb(212, 227, 249)),
+            6 => (rgb(238, 229, 252), rgb(218, 203, 245), rgb(225, 212, 248)),
             _ => (rgb(255, 246, 194), rgb(250, 232, 147), rgb(244, 230, 164)),
         };
         if id == 2 {
@@ -617,6 +670,15 @@ impl Palette {
             }
         }
     }
+}
+
+pub fn mix_color(a: u32, b: u32, weight_b: u32) -> u32 {
+    let weight_b = weight_b.min(255);
+    let weight_a = 255 - weight_b;
+    let r = ((a & 0xff) * weight_a + (b & 0xff) * weight_b + 127) / 255;
+    let g = (((a >> 8) & 0xff) * weight_a + ((b >> 8) & 0xff) * weight_b + 127) / 255;
+    let b_ch = (((a >> 16) & 0xff) * weight_a + ((b >> 16) & 0xff) * weight_b + 127) / 255;
+    rgb(r, g, b_ch)
 }
 
 #[derive(Default)]
@@ -685,6 +747,12 @@ impl Brushes {
         }
         let brush = unsafe { CreateSolidBrush(color) };
         if !brush.is_null() {
+            if self.0.len() >= 64 {
+                let (_, oldest) = self.0.remove(0);
+                unsafe {
+                    DeleteObject(oldest);
+                }
+            }
             self.0.push((color, brush));
         }
         brush
@@ -1256,5 +1324,27 @@ pub fn draw_text(dc: HDC, font: HFONT, text: &str, mut rect: RECT, color: u32, f
             &mut rect,
             flags | DT_NOPREFIX,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_palette_adapts_contrast() {
+        let dark = Palette::for_note(7, rgb(30, 32, 38));
+        assert_eq!(dark.paper, rgb(30, 32, 38));
+        assert_eq!(dark.text, rgb(239, 240, 243));
+        assert_ne!(dark.title, dark.paper);
+
+        let light = Palette::for_note(7, rgb(245, 230, 210));
+        assert_eq!(light.paper, rgb(245, 230, 210));
+        assert_eq!(light.text, rgb(41, 41, 40));
+        assert_ne!(light.title, light.paper);
+
+        let purple = Palette::for_note(6, 0);
+        assert_eq!(purple.paper, rgb(238, 229, 252));
+        assert_eq!(purple.text, rgb(41, 41, 40));
     }
 }

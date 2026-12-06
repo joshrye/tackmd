@@ -25,6 +25,9 @@ pub enum Mode {
     Top,
 }
 
+pub const DEFAULT_CUSTOM_COLOR: u32 = crate::win::rgb(62, 66, 72);
+pub const MIN_OPACITY: u8 = 20;
+
 #[derive(Clone, Copy)]
 pub struct State {
     pub x: i32,
@@ -34,6 +37,8 @@ pub struct State {
     pub mode: Mode,
     pub visible: bool,
     pub theme: u8,
+    pub opacity: u8,
+    pub custom_color: u32,
 }
 
 impl Default for State {
@@ -46,6 +51,8 @@ impl Default for State {
             mode: Mode::Normal,
             visible: false,
             theme: 0,
+            opacity: 100,
+            custom_color: DEFAULT_CUSTOM_COLOR,
         }
     }
 }
@@ -110,7 +117,7 @@ impl Store {
         for (path, state) in &self.states {
             let _ = writeln!(
                 data,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 path.display(),
                 state.x,
                 state.y,
@@ -118,7 +125,9 @@ impl Store {
                 state.h,
                 state.mode as u8,
                 u8::from(state.visible),
-                state.theme
+                state.theme,
+                state.opacity,
+                state.custom_color & 0x00ff_ffff
             );
         }
         atomic_write(&file, data.as_bytes())
@@ -184,6 +193,14 @@ fn load_states(file: &Path, active: &Path) -> io::Result<BTreeMap<PathBuf, State
             Some(Ok(theme)),
         ] = std::array::from_fn(|_| numbers.next())
         {
+            let opacity = match numbers.next() {
+                Some(Ok(value)) => value.clamp(i32::from(MIN_OPACITY), 100) as u8,
+                _ => 100,
+            };
+            let custom_color = match numbers.next() {
+                Some(Ok(value)) if value >= 0 => (value as u32) & 0x00ff_ffff,
+                _ => DEFAULT_CUSTOM_COLOR,
+            };
             states.insert(
                 path,
                 State {
@@ -197,7 +214,9 @@ fn load_states(file: &Path, active: &Path) -> io::Result<BTreeMap<PathBuf, State
                         _ => Mode::Normal,
                     },
                     visible: visible != 0,
-                    theme: theme.clamp(0, 5) as u8,
+                    theme: theme.clamp(0, 7) as u8,
+                    opacity,
+                    custom_color,
                 },
             );
         }
@@ -470,5 +489,55 @@ impl Store {
             states: BTreeMap::new(),
             resistant: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_roundtrip_and_backwards_compat() {
+        let dir = std::env::temp_dir().join(format!("tackmd-storage-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("notes");
+        fs::create_dir_all(&root).unwrap();
+
+        let state_file = dir.join("state.ini");
+        fs::write(
+            &state_file,
+            format!(
+                "[root]{}\nLegacy.md\t10\t20\t300\t240\t1\t1\t5\nCustom.md\t30\t40\t320\t250\t2\t1\t7\t65\t112233\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let loaded = load_states(&state_file, &root).unwrap();
+        let legacy = loaded.get(Path::new("Legacy.md")).unwrap();
+        assert_eq!(legacy.theme, 5);
+        assert_eq!(legacy.opacity, 100);
+        assert_eq!(legacy.custom_color, DEFAULT_CUSTOM_COLOR);
+
+        let custom = loaded.get(Path::new("Custom.md")).unwrap();
+        assert_eq!(custom.theme, 7);
+        assert_eq!(custom.opacity, 65);
+        assert_eq!(custom.custom_color, 112233);
+
+        let store = Store {
+            root: root.clone(),
+            dir: dir.clone(),
+            states: loaded,
+            resistant: false,
+        };
+        store.save_states().unwrap();
+        let reloaded = load_states(&state_file, &root).unwrap();
+        let custom2 = reloaded.get(Path::new("Custom.md")).unwrap();
+        assert_eq!(custom2.theme, 7);
+        assert_eq!(custom2.opacity, 65);
+        assert_eq!(custom2.custom_color, 112233);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
