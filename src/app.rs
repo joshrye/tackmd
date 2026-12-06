@@ -43,6 +43,7 @@ const BENCH_COMMAND: u32 = WM_APP + 7;
 const BENCH_RESULT: u32 = WM_APP + 8;
 const FOREGROUND_CHANGED: u32 = WM_APP + 9;
 const OPEN_MANAGER: u32 = WM_APP + 10;
+const NEW_NOTE: u32 = WM_APP + 11;
 const SAVE_TIMER: usize = 1;
 const IDLE_TIMER: usize = 2;
 const WATCH_TIMER: usize = 3;
@@ -174,6 +175,14 @@ impl Note {
     }
     fn title_height(&self) -> i32 {
         scale(31, self.dpi)
+    }
+    fn new_note_button(&self) -> RECT {
+        RECT {
+            left: scale(5, self.dpi),
+            top: scale(5, self.dpi),
+            right: scale(29, self.dpi),
+            bottom: self.title_height(),
+        }
     }
     fn disk_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
         let meta = fs::metadata(&self.path).ok()?;
@@ -1078,6 +1087,7 @@ unsafe extern "system" fn controller_proc(
             _ => (),
         },
         WM_HOTKEY | OPEN_MANAGER => menu_command(hwnd, MENU_MANAGER),
+        NEW_NOTE => menu_command(hwnd, MENU_NEW),
         WM_CLOSE => menu_command(hwnd, MENU_EXIT),
         CLOSE_NOTE => report(
             hwnd,
@@ -1800,7 +1810,9 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         GetCursorPos(&mut cursor);
                         ScreenToClient(hwnd, &mut cursor);
                     }
-                    if cursor.y < note.title_height() {
+                    if unsafe { PtInRect(&note.new_note_button(), cursor) } != 0 {
+                        IDC_HAND
+                    } else if cursor.y < note.title_height() {
                         IDC_ARROW
                     } else {
                         IDC_IBEAM
@@ -1962,7 +1974,10 @@ fn hit_chrome(hwnd: HWND, note: &Note, lp: LPARAM) -> u32 {
             return HTRIGHT;
         }
     }
-    if pt.y < note.title_height() && pt.x < rect.right - scale(94, note.dpi) {
+    if pt.y < note.title_height()
+        && pt.x < rect.right - scale(94, note.dpi)
+        && unsafe { PtInRect(&note.new_note_button(), pt) } == 0
+    {
         HTCAPTION
     } else {
         HTCLIENT
@@ -2003,12 +2018,24 @@ fn paint(hwnd: HWND, note: &mut Note) {
                 ..rect
             };
             brushes.fill(dc, title_rect, palette.title);
+            let new_note = note.new_note_button();
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+            draw_text(
+                dc,
+                fonts.get(note.dpi, 0, 0),
+                "+",
+                RECT {
+                    top: title_rect.top,
+                    ..new_note
+                },
+                palette.text,
+                flags | DT_CENTER,
+            );
             let label_rect = RECT {
-                left: scale(12, note.dpi),
+                left: new_note.right + scale(5, note.dpi),
                 right: rect.right - scale(98, note.dpi),
                 ..title_rect
             };
-            let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
             draw_text(
                 dc,
                 fonts.get(note.dpi, 0, 1),
@@ -2285,7 +2312,13 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
     with_note(hwnd, |note| {
         if y < note.title_height() {
             let right = client_rect(hwnd).right;
-            if x >= right - scale(35, note.dpi) {
+            if unsafe { PtInRect(&note.new_note_button(), POINT { x, y }) } != 0 {
+                if !double {
+                    unsafe {
+                        PostMessageW(note.controller, NEW_NOTE, 0, 0);
+                    }
+                }
+            } else if x >= right - scale(35, note.dpi) {
                 unsafe {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
