@@ -1279,27 +1279,46 @@ fn populate(hwnd: HWND) {
             state.visible.push(i);
         }
 
-        let sort = state.sort;
-        let notes = &state.notes;
-        state.visible.sort_by(|&a, &b| {
-            let na = &notes[a];
-            let nb = &notes[b];
-            let ord = match sort {
-                SortOrder::Recent => nb.modified.cmp(&na.modified),
-                SortOrder::NameAsc => na.title.to_lowercase().cmp(&nb.title.to_lowercase()),
-                SortOrder::NameDesc => nb.title.to_lowercase().cmp(&na.title.to_lowercase()),
-                SortOrder::OpenFirst => nb
-                    .open
-                    .cmp(&na.open)
-                    .then_with(|| nb.modified.cmp(&na.modified)),
-            };
-            ord.then_with(|| na.title.to_lowercase().cmp(&nb.title.to_lowercase()))
-        });
+        sort_visible(state);
+        if state.selected.len() == 1
+            && let Some(selected_path) = state.selected.iter().next()
+            && let Some(vis_idx) = state
+                .visible
+                .iter()
+                .position(|&idx| &state.notes[idx].path == selected_path)
+        {
+            if state.focus_idx.is_some() {
+                state.focus_idx = Some(vis_idx);
+            }
+            if state.anchor.is_some() {
+                state.anchor = Some(vis_idx);
+            }
+        }
     });
     recompute_layout(hwnd);
     unsafe {
         InvalidateRect(hwnd, null(), 0);
     }
+}
+
+fn sort_visible(state: &mut Manager) {
+    let sort = state.sort;
+    let notes = &state.notes;
+    state.visible.sort_by(|&a, &b| {
+        let na = &notes[a];
+        let nb = &notes[b];
+        let ord = match sort {
+            SortOrder::Recent => nb.modified.cmp(&na.modified),
+            SortOrder::NameAsc => na.title.to_lowercase().cmp(&nb.title.to_lowercase()),
+            SortOrder::NameDesc => nb.title.to_lowercase().cmp(&na.title.to_lowercase()),
+            SortOrder::OpenFirst => nb
+                .open
+                .cmp(&na.open)
+                .then_with(|| nb.modified.cmp(&na.modified)),
+        };
+        ord.then_with(|| na.title.to_lowercase().cmp(&nb.title.to_lowercase()))
+            .then_with(|| na.title.cmp(&nb.title))
+    });
 }
 
 fn recompute_layout(hwnd: HWND) {
@@ -5568,5 +5587,76 @@ mod tests {
             let _ = UnregisterClassW(FORM, hinstance);
             let _ = UnregisterClassW(PROMPT, hinstance);
         }
+    }
+
+    #[test]
+    fn sort_visible_orders_recent_name_and_open_first() {
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_760_000_100);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_760_000_200);
+        let t3 = UNIX_EPOCH + Duration::from_secs(1_760_000_300);
+        let mut state = Manager::default();
+        state.notes = vec![
+            NoteEntry {
+                path: PathBuf::from("Beta.md"),
+                title: "Beta".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: true,
+                preview: String::new(),
+                modified: Some(t1),
+                timestamp: String::new(),
+            },
+            NoteEntry {
+                path: PathBuf::from("alpha.md"),
+                title: "alpha".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: false,
+                preview: String::new(),
+                modified: Some(t3),
+                timestamp: String::new(),
+            },
+            NoteEntry {
+                path: PathBuf::from("Gamma.md"),
+                title: "Gamma".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: true,
+                preview: String::new(),
+                modified: Some(t2),
+                timestamp: String::new(),
+            },
+            NoteEntry {
+                path: PathBuf::from("Delta.md"),
+                title: "Delta".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: false,
+                preview: String::new(),
+                modified: Some(t2),
+                timestamp: String::new(),
+            },
+        ];
+        state.visible = vec![0, 1, 2, 3];
+
+        fn titles(s: &Manager) -> Vec<&str> {
+            s.visible.iter().map(|&i| s.notes[i].title.as_str()).collect()
+        }
+
+        state.sort = SortOrder::Recent;
+        sort_visible(&mut state);
+        assert_eq!(titles(&state), vec!["alpha", "Delta", "Gamma", "Beta"]);
+
+        state.sort = SortOrder::NameAsc;
+        sort_visible(&mut state);
+        assert_eq!(titles(&state), vec!["alpha", "Beta", "Delta", "Gamma"]);
+
+        state.sort = SortOrder::NameDesc;
+        sort_visible(&mut state);
+        assert_eq!(titles(&state), vec!["Gamma", "Delta", "Beta", "alpha"]);
+
+        state.sort = SortOrder::OpenFirst;
+        sort_visible(&mut state);
+        assert_eq!(titles(&state), vec!["Gamma", "Beta", "alpha", "Delta"]);
     }
 }

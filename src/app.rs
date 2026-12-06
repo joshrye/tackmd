@@ -45,6 +45,7 @@ const BENCH_RESULT: u32 = WM_APP + 8;
 const FOREGROUND_CHANGED: u32 = WM_APP + 9;
 const OPEN_MANAGER: u32 = WM_APP + 10;
 const NEW_NOTE: u32 = WM_APP + 11;
+const REFRESH_MANAGER: u32 = WM_APP + 12;
 const SAVE_TIMER: usize = 1;
 const IDLE_TIMER: usize = 2;
 const WATCH_TIMER: usize = 3;
@@ -169,6 +170,7 @@ struct Note {
     pending_mode: bool,
     over_desktop: bool,
     dirty: bool,
+    state_dirty: bool,
     disk_stamp: Option<(std::time::SystemTime, u64)>,
 }
 
@@ -191,6 +193,17 @@ impl Note {
         let meta = fs::metadata(&self.path).ok()?;
         Some((meta.modified().ok()?, meta.len()))
     }
+    fn disk_text_with_state(&self) -> std::borrow::Cow<'_, str> {
+        if self.state_dirty {
+            let prefix = self.editor.prefix_for(self.state);
+            self.editor
+                .disk_text_with_prefix(&prefix)
+                .into_owned()
+                .into()
+        } else {
+            self.editor.disk_text()
+        }
+    }
     fn queue_save(&mut self, hwnd: HWND) {
         self.dirty = true;
         unsafe {
@@ -207,8 +220,8 @@ impl Note {
         let stamp = self.disk_stamp();
         if self.disk_stamp != stamp {
             let current = fs::read_to_string(&self.path);
-            if !matches!(&current, Ok(text) if text == self.editor.disk_text().as_ref()) {
-                let text = self.editor.disk_text();
+            let text = self.disk_text_with_state();
+            if !matches!(&current, Ok(disk) if disk == text.as_ref()) {
                 let parent = self.path.parent().unwrap();
                 let conflict_id = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -227,10 +240,35 @@ impl Note {
                 return Ok(());
             }
         }
+        if self.state_dirty {
+            self.editor.update_prefix(self.state);
+            self.state_dirty = false;
+        }
         storage::atomic_write(&self.path, self.editor.disk_text().as_bytes())?;
         self.disk_stamp = self.disk_stamp();
         self.dirty = false;
+        unsafe {
+            PostMessageW(self.controller, REFRESH_MANAGER, 0, 0);
+        }
         Ok(())
+    }
+    fn save_state(&mut self, hwnd: HWND) -> io::Result<bool> {
+        if !self.state_dirty {
+            return Ok(false);
+        }
+        let stamp = self.disk_stamp();
+        let current = fs::read_to_string(&self.path)?;
+        if self.disk_stamp != stamp && !self.dirty && current != self.editor.disk_text().as_ref() {
+            self.editor.load(current.clone());
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        let changed = storage::write_frontmatter_state(&self.path, &current, self.state)?;
+        self.editor.update_prefix(self.state);
+        self.disk_stamp = self.disk_stamp();
+        self.state_dirty = false;
+        Ok(changed)
     }
     fn reload(&mut self, hwnd: HWND) {
         if self.dirty {
@@ -611,7 +649,8 @@ impl App {
             .to_string_lossy()
             .into_owned();
         let caption = wide(&title);
-        let mut state = storage::state_from_text(&text).unwrap_or_default();
+        let disk_state = storage::state_from_text(&text);
+        let mut state = disk_state.unwrap_or_default();
         let dpi = unsafe { GetDpiForSystem() }.max(96);
         if state.x == i32::MIN || !on_monitor(state) {
             let work = work_area();
@@ -625,6 +664,7 @@ impl App {
             state.y = state.y.min((work.bottom - state.h).max(work.top));
         }
         state.visible = true;
+        let state_dirty = disk_state != Some(state);
         let mut editor = Editor::new(text);
         editor.select(tags::body_start(&editor.text), false);
         let resistant = self.store.resistant || !self.store.normal_taskbar;
@@ -643,6 +683,7 @@ impl App {
             over_desktop: self.desktop_focused
                 && (state.mode == Mode::Desktop || state.mode == Mode::Normal && resistant),
             dirty: false,
+            state_dirty,
             disk_stamp,
         };
         let note = Box::into_raw(Box::new(RefCell::new(note)));
@@ -693,7 +734,9 @@ impl App {
                 SetForegroundWindow(hwnd);
             }
         }
-        self.mark_state();
+        if with_note(hwnd, |note| note.state_dirty) == Some(true) {
+            self.mark_state();
+        }
         manager::refresh_soon(self.manager);
         Ok(())
     }
@@ -710,19 +753,23 @@ impl App {
             note.save(hwnd)?;
             capture(hwnd, note);
             note.state.visible = keep_visible;
+            note.state_dirty = true;
             note.pending_mode = true;
+            note.save_state(hwnd)?;
             Ok::<_, io::Error>(note.state)
         })
         .unwrap()?;
-        self.store.save_state(relative, state)?;
-        self.store.states.remove(relative);
+        if keep_visible {
+            self.store.states.insert(relative.to_owned(), state);
+        } else {
+            self.store.states.remove(relative);
+        }
         self.notes.remove(relative);
         destroy_note(hwnd);
         GDI.with(|cell| cell.borrow_mut().images.hide(hwnd));
         if self.notes.is_empty() {
             GDI.with(|cell| cell.borrow_mut().images.invalidate());
         }
-        self.mark_state();
         manager::refresh_soon(self.manager);
         Ok(())
     }
@@ -752,15 +799,24 @@ impl App {
         if !self.state_dirty {
             return Ok(());
         }
+        let mut changed = false;
         for (path, &hwnd) in &self.notes {
-            with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
-            if let Some(state) = with_note(hwnd, |note| note.state) {
-                self.store.states.insert(path.clone(), state);
+            let (note_changed, state) = with_note(hwnd, |note| {
+                let dirty = note.dirty;
+                note.save(hwnd)?;
+                let state_changed = note.save_state(hwnd)?;
+                Ok::<_, io::Error>((dirty || state_changed, note.state))
+            })
+            .unwrap()?;
+            if note_changed {
+                changed = true;
             }
+            self.store.states.insert(path.clone(), state);
         }
-        self.store.save_states()?;
         self.state_dirty = false;
-        manager::refresh_soon(self.manager);
+        if changed {
+            manager::refresh_soon(self.manager);
+        }
         Ok(())
     }
 
@@ -942,9 +998,19 @@ impl App {
     }
 
     pub fn edit_tags(&mut self, path: &Path, tags: &[String]) -> io::Result<()> {
+        self.edit_tags_with_mtime(path, tags, false)
+    }
+
+    fn edit_tags_with_mtime(
+        &mut self,
+        path: &Path,
+        tags: &[String],
+        preserve_mtime: bool,
+    ) -> io::Result<()> {
         if let Some(&hwnd) = self.notes.get(path) {
             return with_note(hwnd, |note| {
                 note.save(hwnd)?;
+                note.save_state(hwnd)?;
                 note.reload(hwnd);
                 let text = note.editor.disk_text().into_owned();
                 if let Some((range, value)) = tags::edit(&text, tags) {
@@ -952,9 +1018,21 @@ impl App {
                     updated.replace_range(range, &value);
                     note.editor.load(updated);
                     note.editor.select(0, false);
-                    note.dirty = true;
-                    refresh_editor(hwnd, note, true, false);
-                    note.save(hwnd)?;
+                    if preserve_mtime {
+                        storage::atomic_write_preserving_mtime(
+                            &note.path,
+                            note.editor.disk_text().as_bytes(),
+                        )?;
+                        note.disk_stamp = note.disk_stamp();
+                        note.dirty = false;
+                        unsafe {
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    } else {
+                        note.dirty = true;
+                        refresh_editor(hwnd, note, true, false);
+                        note.save(hwnd)?;
+                    }
                 }
                 Ok(())
             })
@@ -964,7 +1042,11 @@ impl App {
         let mut text = fs::read_to_string(&path)?;
         if let Some((range, value)) = tags::edit(&text, tags) {
             text.replace_range(range, &value);
-            storage::atomic_write(&path, text.as_bytes())?;
+            if preserve_mtime {
+                storage::atomic_write_preserving_mtime(&path, text.as_bytes())?;
+            } else {
+                storage::atomic_write(&path, text.as_bytes())?;
+            }
         }
         Ok(())
     }
@@ -972,7 +1054,12 @@ impl App {
     pub fn rename(&mut self, old: &Path, new: &Path) -> io::Result<()> {
         let hwnd = self.notes.get(old).copied();
         if let Some(hwnd) = hwnd {
-            with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
+            with_note(hwnd, |note| {
+                note.save(hwnd)?;
+                note.save_state(hwnd)?;
+                Ok::<_, io::Error>(())
+            })
+            .unwrap()?;
         }
         let source = wide(self.store.root.join(old));
         let destination = self.store.root.join(new);
@@ -1008,7 +1095,6 @@ impl App {
                 }
             });
         }
-        self.mark_state();
         Ok(())
     }
 
@@ -1022,7 +1108,6 @@ impl App {
             GDI.with(|cell| cell.borrow_mut().images.hide(hwnd));
         }
         self.store.states.remove(path);
-        self.mark_state();
         Ok(())
     }
 
@@ -1040,26 +1125,26 @@ impl App {
     pub fn set_note_color(&mut self, path: &Path, color: u32) -> io::Result<()> {
         let color = color & 0x00ff_ffff;
         if let Some(&hwnd) = self.notes.get(path) {
-            with_note(hwnd, |note| {
-                note.state.color = color;
-                note.dirty = true;
-                let _ = note.save(hwnd);
-                unsafe {
-                    InvalidateRect(hwnd, null(), 0);
+            let state = with_note(hwnd, |note| {
+                note.save(hwnd)?;
+                if note.state.color != color {
+                    note.state.color = color;
+                    note.state_dirty = true;
+                    unsafe {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
                 }
-            });
-            if let Some(state) = with_note(hwnd, |note| note.state) {
-                self.store.states.insert(path.to_owned(), state);
-                self.store.save_state(path, state)?;
-            }
-            self.mark_state();
+                note.save_state(hwnd)?;
+                Ok::<_, io::Error>(note.state)
+            })
+            .unwrap()?;
+            self.store.states.insert(path.to_owned(), state);
             return Ok(());
         }
-        let full = self.store.root.join(path);
-        let text = fs::read_to_string(&full)?;
+        let text = fs::read_to_string(self.store.root.join(path))?;
         let mut state = storage::state_from_text(&text).unwrap_or_default();
         state.color = color;
-        storage::atomic_write(&full, storage::update_frontmatter(&text, state).as_bytes())
+        self.store.save_state(path, state)
     }
 
     pub fn rename_or_remove_tag(&mut self, old_tag: &str, new_tag: Option<&str>) -> io::Result<()> {
@@ -1079,7 +1164,7 @@ impl App {
                     tags.insert(pos, new_tag.to_owned());
                 }
             }
-            self.edit_tags(&path, &tags)?;
+            self.edit_tags_with_mtime(&path, &tags, true)?;
         }
         let mut saved = self.store.saved_tags.clone();
         if let Some(pos) = saved.iter().position(|tag| tag == old_tag) {
@@ -1184,6 +1269,9 @@ unsafe extern "system" fn controller_proc(
         },
         STATE_DIRTY => {
             with_app(App::mark_state);
+        }
+        REFRESH_MANAGER => {
+            with_app(|app| manager::refresh_soon(app.manager));
         }
         WM_TIMER => match wp {
             SAVE_TIMER => report(hwnd, with_app(App::save_state)),
@@ -1604,25 +1692,26 @@ pub fn theme_color(theme: u8) -> u32 {
     }
 }
 
-pub fn set_note_theme(hwnd: HWND, theme: u8) {
-    let color = theme_color(theme);
-    with_note(hwnd, |note| {
+fn update_note_color(hwnd: HWND, note: &mut Note, color: u32) {
+    let color = color & 0x00ff_ffff;
+    if note.state.color != color {
         note.state.color = color;
+        note.state_dirty = true;
         unsafe {
             PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+            PostMessageW(note.controller, REFRESH_MANAGER, 0, 0);
             InvalidateRect(hwnd, null(), 0);
         }
-    });
+    }
+}
+
+pub fn set_note_theme(hwnd: HWND, theme: u8) {
+    let color = theme_color(theme);
+    with_note(hwnd, |note| update_note_color(hwnd, note, color));
 }
 
 pub fn set_note_custom_color(hwnd: HWND, color: u32) {
-    with_note(hwnd, |note| {
-        note.state.color = color & 0x00ff_ffff;
-        unsafe {
-            PostMessageW(note.controller, STATE_DIRTY, 0, 0);
-            InvalidateRect(hwnd, null(), 0);
-        }
-    });
+    with_note(hwnd, |note| update_note_color(hwnd, note, color));
 }
 
 pub fn set_note_opacity(hwnd: HWND, opacity: u8, commit: bool) {
@@ -1630,6 +1719,7 @@ pub fn set_note_opacity(hwnd: HWND, opacity: u8, commit: bool) {
         note.state.opacity = opacity.clamp(MIN_OPACITY, 100);
         apply_opacity(hwnd, note.state.opacity, !commit);
         if commit {
+            note.state_dirty = true;
             unsafe {
                 PostMessageW(note.controller, STATE_DIRTY, 0, 0);
             }
@@ -1637,17 +1727,27 @@ pub fn set_note_opacity(hwnd: HWND, opacity: u8, commit: bool) {
     });
 }
 
-fn capture(hwnd: HWND, note: &mut Note) {
+fn capture(hwnd: HWND, note: &mut Note) -> bool {
     unsafe {
         if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
-            return;
+            return false;
         }
     }
     let rect = window_rect(hwnd);
-    note.state.x = rect.left;
-    note.state.y = rect.top;
-    note.state.w = rect.right - rect.left;
-    note.state.h = rect.bottom - rect.top;
+    let (x, y, w, h) = (
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    );
+    if (note.state.x, note.state.y, note.state.w, note.state.h) == (x, y, w, h) {
+        return false;
+    }
+    note.state.x = x;
+    note.state.y = y;
+    note.state.w = w;
+    note.state.h = h;
+    true
 }
 
 fn protected_position(hwnd: HWND, note: &mut Note, lp: LPARAM) {
@@ -1967,9 +2067,13 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             with_note(hwnd, |note| {
                 let pos = unsafe { &*(lp as *const WINDOWPOS) };
                 if pos.flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
-                    capture(hwnd, note);
+                    if capture(hwnd, note) {
+                        note.state_dirty = true;
+                        unsafe {
+                            PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+                        }
+                    }
                     unsafe {
-                        PostMessageW(note.controller, STATE_DIRTY, 0, 0);
                         InvalidateRect(hwnd, null(), 0);
                     }
                 }
@@ -2561,14 +2665,18 @@ fn note_command(hwnd: HWND, command: u32) {
         with_note(hwnd, |note| {
             let changed = match command {
                 PIN_DESKTOP | PIN_NORMAL | PIN_TOP => {
-                    note.state.mode = match command {
+                    let mode = match command {
                         PIN_DESKTOP => Mode::Desktop,
                         PIN_TOP => Mode::Top,
                         _ => Mode::Normal,
                     };
-                    apply_mode(hwnd, note);
-                    unsafe {
-                        PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+                    if note.state.mode != mode {
+                        note.state.mode = mode;
+                        note.state_dirty = true;
+                        apply_mode(hwnd, note);
+                        unsafe {
+                            PostMessageW(note.controller, STATE_DIRTY, 0, 0);
+                        }
                     }
                     return Ok(());
                 }
@@ -2579,13 +2687,7 @@ fn note_command(hwnd: HWND, command: u32) {
                     return Ok(());
                 }
                 THEME..=56 => {
-                    note.state.color = match command - THEME {
-                        _ => theme_color((command - THEME) as u8),
-                    };
-                    unsafe {
-                        PostMessageW(note.controller, STATE_DIRTY, 0, 0);
-                        InvalidateRect(hwnd, null(), 0);
-                    }
+                    update_note_color(hwnd, note, theme_color((command - THEME) as u8));
                     return Ok(());
                 }
                 COPY => {
@@ -2700,5 +2802,123 @@ mod tests {
         assert_eq!(extended_style(Mode::Desktop, false), WS_EX_TOOLWINDOW);
         assert_eq!(extended_style(Mode::Top, true), WS_EX_TOOLWINDOW);
         assert_eq!(extended_style(Mode::Top, false), WS_EX_TOOLWINDOW);
+    }
+
+    #[test]
+    fn state_saves_and_closing_notes_do_not_scramble_recent_order() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+
+        let dir = std::env::temp_dir().join(format!("tackmd-sort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_state = State {
+            x: 100,
+            y: 100,
+            w: 300,
+            h: 240,
+            mode: Mode::Normal,
+            visible: false,
+            color: storage::DEFAULT_CUSTOM_COLOR,
+            opacity: 100,
+        };
+        let test_note = dir.join("Test note.md");
+        let note3 = dir.join("New note 3.md");
+        let note13 = dir.join("New note 13.md");
+        for path in [&test_note, &note3, &note13] {
+            fs::write(path, storage::update_frontmatter("initial", base_state)).unwrap();
+        }
+
+        let set_mtime = |path: &Path, ticks: u64| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let ft = FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            unsafe {
+                assert_ne!(SetFileTime(file.as_raw_handle(), null(), null(), &ft), 0);
+            }
+        };
+        use std::os::windows::io::AsRawHandle;
+        let t_test = 133_800_000_000_000_000u64;
+        let t_3 = 133_700_000_000_000_000u64;
+        let t_13 = 133_600_000_000_000_000u64;
+        set_mtime(&test_note, t_test);
+        set_mtime(&note3, t_3);
+        set_mtime(&note13, t_13);
+
+        let _ = registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS);
+        let mut store = Store::temporary(dir.clone());
+        store.states.insert(PathBuf::from("Test note.md"), base_state);
+        store.states.insert(PathBuf::from("New note 3.md"), base_state);
+        store.states.insert(PathBuf::from("New note 13.md"), base_state);
+
+        let mut app = App {
+            controller: null_mut(),
+            store,
+            manager: null_mut(),
+            notes: BTreeMap::new(),
+            watcher: None,
+            taskbar_created: 0,
+            state_dirty: false,
+            benchmark: None,
+            exit_pending: false,
+            foreground_hook: null_mut(),
+            desktop_focused: false,
+        };
+
+        // 1. Open New note 3 and edit its body -> only New note 3 gets a newer mtime.
+        app.show_note(Path::new("New note 3.md"), false).unwrap();
+        let hwnd3 = *app.notes.get(Path::new("New note 3.md")).unwrap();
+        with_note(hwnd3, |note| {
+            note.editor.select(note.editor.text.len(), false);
+            assert!(note.editor.insert(" dwdwh"));
+            note.dirty = true;
+            note.save(hwnd3).unwrap();
+        })
+        .unwrap();
+
+        let mtime = |p: &Path| fs::metadata(p).unwrap().last_write_time();
+        let t_3_edited = mtime(&note3);
+        assert!(t_3_edited > t_test);
+        assert_eq!(mtime(&test_note), t_test);
+        assert_eq!(mtime(&note13), t_13);
+
+        // 2. Change color of New note 3 and flush state -> order and other notes' mtimes stay intact.
+        app.set_note_color(Path::new("New note 3.md"), theme_color(3))
+            .unwrap();
+        app.mark_state();
+        app.save_state().unwrap();
+        assert_eq!(mtime(&note3), t_3_edited);
+        assert_eq!(mtime(&test_note), t_test);
+        assert_eq!(mtime(&note13), t_13);
+
+        // 3. Close New note 3 and trigger save_state -> New note 3 stays newest, not buried!
+        app.hide_note(Path::new("New note 3.md"), false).unwrap();
+        app.mark_state();
+        app.save_state().unwrap();
+        assert_eq!(mtime(&note3), t_3_edited);
+        assert_eq!(mtime(&test_note), t_test);
+        assert_eq!(mtime(&note13), t_13);
+        let note3_text = fs::read_to_string(&note3).unwrap();
+        assert!(note3_text.contains("dwdwh"));
+        assert!(!storage::state_from_text(&note3_text).unwrap().visible);
+        assert_eq!(
+            storage::state_from_text(&note3_text).unwrap().color,
+            theme_color(3)
+        );
+
+        // 4. Open and close New note 13 without editing -> keeps its original mtime and position.
+        app.show_note(Path::new("New note 13.md"), false).unwrap();
+        app.save_state().unwrap();
+        app.hide_note(Path::new("New note 13.md"), false).unwrap();
+        app.mark_state();
+        app.save_state().unwrap();
+        assert_eq!(mtime(&note3), t_3_edited);
+        assert_eq!(mtime(&test_note), t_test);
+        assert_eq!(mtime(&note13), t_13);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

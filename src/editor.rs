@@ -97,15 +97,32 @@ impl Editor {
     }
 
     pub fn disk_text(&self) -> std::borrow::Cow<'_, str> {
+        self.disk_text_with_prefix(&self.prefix)
+    }
+
+    pub fn prefix_for(&self, state: crate::storage::State) -> String {
+        let ending = if self.prefix.contains("\r\n") || (self.prefix.is_empty() && self.crlf) {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        crate::storage::update_frontmatter_with_ending(&self.prefix, state, ending)
+    }
+
+    pub fn update_prefix(&mut self, state: crate::storage::State) {
+        self.prefix = self.prefix_for(state);
+    }
+
+    pub fn disk_text_with_prefix(&self, prefix: &str) -> std::borrow::Cow<'_, str> {
         let body = if self.crlf {
             self.text.replace('\n', "\r\n")
         } else {
             self.text.clone()
         };
-        if self.prefix.is_empty() {
+        if prefix.is_empty() {
             return body.into();
         }
-        let mut text = self.prefix.clone();
+        let mut text = prefix.to_owned();
         text.push_str(&body);
         text.into()
     }
@@ -1348,5 +1365,22 @@ mod tests {
         let purple = Palette::theme(6);
         assert_eq!(purple.paper, rgb(238, 229, 252));
         assert_eq!(purple.text, rgb(41, 41, 40));
+    }
+
+    #[test]
+    fn update_prefix_preserves_body_and_horizontal_rule() {
+        let mut editor = Editor::new(String::new());
+        assert!(editor.insert("---\nfoo\n---\nBody"));
+        let state = crate::storage::State {
+            x: 42,
+            y: 84,
+            visible: true,
+            ..Default::default()
+        };
+        editor.update_prefix(state);
+        assert_eq!(editor.text, "---\nfoo\n---\nBody");
+        let saved = editor.disk_text();
+        assert_eq!(crate::storage::state_from_text(&saved).unwrap(), state);
+        assert!(saved.ends_with("---\n---\nfoo\n---\nBody"));
     }
 }

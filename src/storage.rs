@@ -4,7 +4,11 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::windows::{ffi::OsStringExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStringExt,
+        fs::MetadataExt,
+        io::AsRawHandle,
+    },
     path::{Component, Path, PathBuf},
     pin::Pin,
     ptr::{null, null_mut},
@@ -17,7 +21,7 @@ use windows_sys::Win32::{
     UI::Shell::*,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     Desktop,
     #[default]
@@ -28,7 +32,7 @@ pub enum Mode {
 pub const DEFAULT_CUSTOM_COLOR: u32 = crate::win::rgb(255, 246, 194);
 pub const MIN_OPACITY: u8 = 20;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     pub x: i32,
     pub y: i32,
@@ -147,15 +151,7 @@ impl Store {
     pub fn save_state(&self, path: &Path, state: State) -> io::Result<()> {
         let file = self.root.join(path);
         let text = fs::read_to_string(&file)?;
-        atomic_write(&file, update_frontmatter(&text, state).as_bytes())
-    }
-
-    pub fn save_states(&self) -> io::Result<()> {
-        for (path, state) in &self.states {
-            if self.root.join(path).is_file() {
-                self.save_state(path, *state)?;
-            }
-        }
+        write_frontmatter_state(&file, &text, state)?;
         Ok(())
     }
 
@@ -242,11 +238,24 @@ pub fn state_from_text(text: &str) -> Option<State> {
     found.then_some(state)
 }
 
+pub fn write_frontmatter_state(file: &Path, text: &str, state: State) -> io::Result<bool> {
+    let updated = update_frontmatter(text, state);
+    let changed = updated != text;
+    if changed {
+        atomic_write_preserving_mtime(file, updated.as_bytes())?;
+    }
+    Ok(changed)
+}
+
 pub fn update_frontmatter(text: &str, state: State) -> String {
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    update_frontmatter_with_ending(text, state, ending)
+}
+
+pub fn update_frontmatter_with_ending(text: &str, state: State, ending: &str) -> String {
     let tags = crate::tags::from_text(text);
     let color =
         ((state.color & 0xff) << 16) | (state.color & 0xff00) | ((state.color >> 16) & 0xff);
-    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut block = format!(
         "---{ending}x: {}{ending}y: {}{ending}width: {}{ending}height: {}{ending}mode: {}{ending}visible: {}{ending}opacity: {}{ending}color: #{:06X}",
         state.x,
@@ -278,16 +287,8 @@ pub fn update_frontmatter(text: &str, state: State) -> String {
     if let Some((_, end)) = frontmatter_bounds(text) {
         format!("{prefix}{block}{}", &text[end..])
     } else {
-        let body = if text
-            .lines()
-            .next()
-            .is_some_and(|line| line.starts_with("Tags:"))
-        {
-            text.split_once('\n').map_or("", |(_, rest)| rest)
-        } else {
-            text
-        };
-        format!("{prefix}{block}{body}")
+        let start = crate::tags::body_start(text).max(prefix.len());
+        format!("{prefix}{block}{}", &text[start..])
     }
 }
 
@@ -381,7 +382,19 @@ pub fn name(input: &str) -> io::Result<String> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with_mtime(path, bytes, false)
+}
+
+pub fn atomic_write_preserving_mtime(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with_mtime(path, bytes, true)
+}
+
+fn atomic_write_with_mtime(path: &Path, bytes: &[u8], preserve_mtime: bool) -> io::Result<()> {
     static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+    let preserved_mtime = preserve_mtime
+        .then(|| fs::metadata(path).ok().map(|meta| meta.last_write_time()))
+        .flatten()
+        .filter(|&mtime| mtime != 0);
     let temp = path.with_file_name(format!(
         ".tackmd-{}-{}.tmp",
         std::process::id(),
@@ -394,6 +407,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
+        if let Some(mtime) = preserved_mtime {
+            let ft = FILETIME {
+                dwLowDateTime: mtime as u32,
+                dwHighDateTime: (mtime >> 32) as u32,
+            };
+            unsafe {
+                SetFileTime(file.as_raw_handle(), null(), null(), &ft);
+            }
+        }
         drop(file);
         let from = wide(&temp);
         let to = wide(path);
@@ -421,7 +443,6 @@ pub fn is_note(path: &Path) -> bool {
 }
 
 pub fn note_files(root: &Path) -> io::Result<Vec<PathBuf>> {
-    use std::os::windows::fs::MetadataExt;
     let mut notes = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -644,6 +665,67 @@ mod tests {
             parse_config("root=C:\\Notes\nnormal_taskbar=0\n"),
             (Some(PathBuf::from("C:\\Notes")), true, false, Vec::new())
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_preserves_mtime_and_skips_unchanged_writes() {
+        let dir = std::env::temp_dir().join(format!("tackmd-mtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let alpha = dir.join("alpha.md");
+        let zeta = dir.join("zeta.md");
+        let initial_state = State {
+            x: 10,
+            y: 20,
+            w: 300,
+            h: 240,
+            mode: Mode::Normal,
+            visible: false,
+            color: DEFAULT_CUSTOM_COLOR,
+            opacity: 100,
+        };
+        fs::write(&alpha, update_frontmatter("Alpha body", initial_state)).unwrap();
+        fs::write(&zeta, update_frontmatter("Zeta body", initial_state)).unwrap();
+
+        let set_mtime = |path: &Path, ticks: u64| {
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            let ft = FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            unsafe {
+                assert_ne!(SetFileTime(file.as_raw_handle(), null(), null(), &ft), 0);
+            }
+        };
+        let alpha_ticks = 133_800_000_000_000_000u64;
+        let zeta_ticks = 133_700_000_000_000_000u64;
+        set_mtime(&alpha, alpha_ticks);
+        set_mtime(&zeta, zeta_ticks);
+
+        let store = Store::temporary(dir.clone());
+        let mut updated_state = initial_state;
+        updated_state.visible = true;
+        updated_state.color = crate::win::rgb(0xfd, 0xe6, 0xed);
+
+        store
+            .save_state(Path::new("alpha.md"), updated_state)
+            .unwrap();
+        store
+            .save_state(Path::new("zeta.md"), initial_state)
+            .unwrap();
+
+        assert_eq!(fs::metadata(&alpha).unwrap().last_write_time(), alpha_ticks);
+        assert_eq!(fs::metadata(&zeta).unwrap().last_write_time(), zeta_ticks);
+        assert_eq!(
+            state_from_text(&fs::read_to_string(&alpha).unwrap()).unwrap(),
+            updated_state
+        );
+
+        atomic_write(&zeta, b"Edited zeta body").unwrap();
+        assert!(fs::metadata(&zeta).unwrap().last_write_time() > alpha_ticks);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
