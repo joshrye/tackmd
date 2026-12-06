@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::{self, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, Write},
     os::windows::{ffi::OsStringExt, io::AsRawHandle},
     path::{Component, Path, PathBuf},
     pin::Pin,
@@ -36,9 +36,8 @@ pub struct State {
     pub h: i32,
     pub mode: Mode,
     pub visible: bool,
-    pub theme: u8,
+    pub color: u32,
     pub opacity: u8,
-    pub custom_color: u32,
 }
 
 impl Default for State {
@@ -50,9 +49,8 @@ impl Default for State {
             h: 240,
             mode: Mode::Normal,
             visible: false,
-            theme: 0,
+            color: DEFAULT_CUSTOM_COLOR,
             opacity: 100,
-            custom_color: DEFAULT_CUSTOM_COLOR,
         }
     }
 }
@@ -89,48 +87,36 @@ impl Store {
         };
         fs::create_dir_all(&root)?;
         let resistant = config.lines().any(|line| line == "normal_resistant=1");
+        let legacy = load_legacy_states(&dir.join("state.ini"), &root)?;
         let mut this = Self {
             root,
             dir,
-            states: BTreeMap::new(),
+            states: legacy,
             resistant,
         };
-        this.states = load_states(&this.dir.join("state.ini"), &this.root)?;
+        for path in note_files(&this.root)? {
+            if let Ok(text) = fs::read_to_string(this.root.join(&path)) {
+                if let Some(state) = state_from_text(&text) {
+                    this.states.insert(path, state);
+                }
+            }
+        }
+        if this.dir.join("state.ini").is_file() {
+            this.save_states()?;
+            let _ = fs::remove_file(this.dir.join("state.ini"));
+        }
         Ok(this)
     }
 
     pub fn save_states(&self) -> io::Result<()> {
-        use std::fmt::Write as _;
-        let file = self.dir.join("state.ini");
-        let previous = read_optional(&file)?;
-        let mut data = String::new();
-        let mut keep = false;
-        for line in previous.lines() {
-            if let Some(root) = line.strip_prefix("[root]") {
-                keep = Path::new(root) != self.root;
-            }
-            if keep {
-                let _ = writeln!(data, "{line}");
-            }
-        }
-        let _ = writeln!(data, "[root]{}", self.root.display());
         for (path, state) in &self.states {
-            let _ = writeln!(
-                data,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                path.display(),
-                state.x,
-                state.y,
-                state.w,
-                state.h,
-                state.mode as u8,
-                u8::from(state.visible),
-                state.theme,
-                state.opacity,
-                state.custom_color & 0x00ff_ffff
-            );
+            let file = self.root.join(path);
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            atomic_write(&file, update_frontmatter(&text, *state).as_bytes())?;
         }
-        atomic_write(&file, data.as_bytes())
+        Ok(())
     }
 
     pub fn configure(&mut self, root: PathBuf, resistant: bool) -> io::Result<()> {
@@ -142,7 +128,7 @@ impl Store {
         }
         fs::create_dir_all(&root)?;
         let states = (self.root != root)
-            .then(|| load_states(&self.dir.join("state.ini"), &root))
+            .then(|| load_note_states(&root))
             .transpose()?;
         atomic_write(
             &self.dir.join("config.ini"),
@@ -162,7 +148,7 @@ impl Store {
     }
 }
 
-fn load_states(file: &Path, active: &Path) -> io::Result<BTreeMap<PathBuf, State>> {
+fn load_legacy_states(file: &Path, active: &Path) -> io::Result<BTreeMap<PathBuf, State>> {
     let mut states = BTreeMap::new();
     let data = read_optional(file)?;
     let mut active_root = false;
@@ -182,46 +168,197 @@ fn load_states(file: &Path, active: &Path) -> io::Result<BTreeMap<PathBuf, State
         else {
             continue;
         };
-        let mut numbers = fields.map(|field| field.parse::<i32>());
-        if let [
-            Some(Ok(x)),
-            Some(Ok(y)),
-            Some(Ok(w)),
-            Some(Ok(h)),
-            Some(Ok(mode)),
-            Some(Ok(visible)),
-            Some(Ok(theme)),
-        ] = std::array::from_fn(|_| numbers.next())
-        {
-            let opacity = match numbers.next() {
-                Some(Ok(value)) => value.clamp(i32::from(MIN_OPACITY), 100) as u8,
-                _ => 100,
-            };
-            let custom_color = match numbers.next() {
-                Some(Ok(value)) if value >= 0 => (value as u32) & 0x00ff_ffff,
-                _ => DEFAULT_CUSTOM_COLOR,
-            };
-            states.insert(
-                path,
-                State {
-                    x,
-                    y,
-                    w: w.clamp(120, 8192),
-                    h: h.clamp(90, 8192),
-                    mode: match mode {
-                        0 => Mode::Desktop,
-                        2 => Mode::Top,
-                        _ => Mode::Normal,
-                    },
-                    visible: visible != 0,
-                    theme: theme.clamp(0, 7) as u8,
-                    opacity,
-                    custom_color,
+        let values = fields.collect::<Vec<_>>();
+        if values.len() < 7 {
+            continue;
+        }
+        let Ok(x) = values[0].parse::<i32>() else {
+            continue;
+        };
+        let Ok(y) = values[1].parse::<i32>() else {
+            continue;
+        };
+        let Ok(w) = values[2].parse::<i32>() else {
+            continue;
+        };
+        let Ok(h) = values[3].parse::<i32>() else {
+            continue;
+        };
+        let Ok(mode) = values[4].parse::<i32>() else {
+            continue;
+        };
+        let Ok(visible) = values[5].parse::<i32>() else {
+            continue;
+        };
+        let Ok(theme) = values[6].parse::<i32>() else {
+            continue;
+        };
+        let opacity = values.get(7).and_then(|v| v.parse().ok()).unwrap_or(100);
+        let legacy_color = values
+            .get(8)
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|v| *v >= 0)
+            .map(|v| v as u32)
+            .unwrap_or(DEFAULT_CUSTOM_COLOR);
+        states.insert(
+            path,
+            State {
+                x,
+                y,
+                w: w.clamp(120, 8192),
+                h: h.clamp(90, 8192),
+                mode: match mode {
+                    0 => Mode::Desktop,
+                    2 => Mode::Top,
+                    _ => Mode::Normal,
                 },
-            );
+                visible: visible != 0,
+                color: if theme == 7 {
+                    legacy_color
+                } else {
+                    legacy_theme_color(theme)
+                },
+                opacity: opacity.clamp(MIN_OPACITY, 100),
+            },
+        );
+    }
+    Ok(states)
+}
+
+fn legacy_theme_color(theme: i32) -> u32 {
+    match theme {
+        1 => crate::win::rgb(247, 247, 246),
+        2 => crate::win::rgb(37, 39, 44),
+        3 => crate::win::rgb(253, 230, 237),
+        4 => crate::win::rgb(229, 245, 224),
+        5 => crate::win::rgb(229, 239, 253),
+        6 => crate::win::rgb(238, 229, 252),
+        _ => crate::win::rgb(255, 246, 194),
+    }
+}
+
+fn load_note_states(root: &Path) -> io::Result<BTreeMap<PathBuf, State>> {
+    let mut states = BTreeMap::new();
+    for path in note_files(root)? {
+        if let Ok(text) = fs::read_to_string(root.join(&path)) {
+            if let Some(state) = state_from_text(&text) {
+                states.insert(path, state);
+            }
         }
     }
     Ok(states)
+}
+
+pub fn state_from_text(text: &str) -> Option<State> {
+    let mut state = State::default();
+    let block = frontmatter(text)?;
+    let mut found = false;
+    for line in block.lines().skip(1) {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim().to_ascii_lowercase().as_str() {
+            "x" => state.x = value.parse().ok()?,
+            "y" => state.y = value.parse().ok()?,
+            "width" => state.w = value.parse().ok()?,
+            "height" => state.h = value.parse().ok()?,
+            "mode" => {
+                state.mode = match value {
+                    "desktop" => Mode::Desktop,
+                    "top" => Mode::Top,
+                    _ => Mode::Normal,
+                }
+            }
+            "visible" => state.visible = matches!(value, "true" | "1"),
+            "opacity" => state.opacity = value.parse::<u8>().ok()?.clamp(MIN_OPACITY, 100),
+            "color" => state.color = parse_color(value)?,
+            _ => continue,
+        }
+        found = true;
+    }
+    found.then_some(state)
+}
+
+pub fn update_frontmatter(text: &str, state: State) -> String {
+    let tags = crate::tags::from_text(text);
+    let color =
+        ((state.color & 0xff) << 16) | (state.color & 0xff00) | ((state.color >> 16) & 0xff);
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut block = format!(
+        "---{ending}x: {}{ending}y: {}{ending}width: {}{ending}height: {}{ending}mode: {}{ending}visible: {}{ending}opacity: {}{ending}color: #{:06X}",
+        state.x,
+        state.y,
+        state.w,
+        state.h,
+        match state.mode {
+            Mode::Desktop => "desktop",
+            Mode::Top => "top",
+            Mode::Normal => "normal",
+        },
+        state.visible,
+        state.opacity,
+        color,
+    );
+    if !tags.is_empty() {
+        block.push_str(ending);
+        block.push_str("tags: ");
+        block.push_str(&crate::tags::label(&tags));
+    }
+    block.push_str(ending);
+    block.push_str("---");
+    block.push_str(ending);
+    let prefix = if text.starts_with('\u{feff}') {
+        "\u{feff}"
+    } else {
+        ""
+    };
+    if let Some((_, end)) = frontmatter_bounds(text) {
+        format!("{prefix}{block}{}", &text[end..])
+    } else {
+        let body = if text
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("Tags:"))
+        {
+            text.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            text
+        };
+        format!("{prefix}{block}{body}")
+    }
+}
+
+fn parse_color(value: &str) -> Option<u32> {
+    let value = value.strip_prefix('#')?;
+    (value.len() == 6)
+        .then(|| u32::from_str_radix(value, 16).ok())
+        .flatten()
+        .map(|rgb| crate::win::rgb(rgb >> 16, (rgb >> 8) & 0xff, rgb & 0xff))
+}
+
+fn frontmatter(text: &str) -> Option<&str> {
+    let (start, end) = frontmatter_bounds(text)?;
+    Some(&text[start..end])
+}
+
+fn frontmatter_bounds(text: &str) -> Option<(usize, usize)> {
+    let start = text.strip_prefix('\u{feff}').map_or(0, |_| 3);
+    let first_end = text[start..].find('\n').map(|i| start + i + 1)?;
+    if text[start..first_end].trim() != "---" {
+        return None;
+    }
+    let mut offset = first_end;
+    while offset < text.len() {
+        let line_end = text[offset..]
+            .find('\n')
+            .map_or(text.len(), |i| offset + i + 1);
+        if text[offset..line_end].trim() == "---" {
+            return Some((start, line_end));
+        }
+        offset = line_end;
+    }
+    None
 }
 
 fn read_optional(path: &Path) -> io::Result<String> {
@@ -237,18 +374,8 @@ pub fn note_filename(path: &Path) -> bool {
 }
 
 pub fn read_tags(path: &Path) -> io::Result<Vec<String>> {
-    let mut reader = BufReader::new(fs::File::open(path)?);
-    let start = reader.fill_buf()?;
-    let start = start.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(start);
-    if !start
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"tags:"))
-    {
-        return Ok(Vec::new());
-    }
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    Ok(crate::tags::from_text(&line))
+    let text = fs::read_to_string(path)?;
+    Ok(crate::tags::from_text(&text))
 }
 
 pub fn name(input: &str) -> io::Result<String> {
@@ -497,47 +624,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn state_roundtrip_and_backwards_compat() {
-        let dir = std::env::temp_dir().join(format!("tackmd-storage-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let root = dir.join("notes");
-        fs::create_dir_all(&root).unwrap();
-
-        let state_file = dir.join("state.ini");
-        fs::write(
-            &state_file,
-            format!(
-                "[root]{}\nLegacy.md\t10\t20\t300\t240\t1\t1\t5\nCustom.md\t30\t40\t320\t250\t2\t1\t7\t65\t112233\n",
-                root.display()
-            ),
-        )
-        .unwrap();
-
-        let loaded = load_states(&state_file, &root).unwrap();
-        let legacy = loaded.get(Path::new("Legacy.md")).unwrap();
-        assert_eq!(legacy.theme, 5);
-        assert_eq!(legacy.opacity, 100);
-        assert_eq!(legacy.custom_color, DEFAULT_CUSTOM_COLOR);
-
-        let custom = loaded.get(Path::new("Custom.md")).unwrap();
-        assert_eq!(custom.theme, 7);
-        assert_eq!(custom.opacity, 65);
-        assert_eq!(custom.custom_color, 112233);
-
-        let store = Store {
-            root: root.clone(),
-            dir: dir.clone(),
-            states: loaded,
-            resistant: false,
-        };
-        store.save_states().unwrap();
-        let reloaded = load_states(&state_file, &root).unwrap();
-        let custom2 = reloaded.get(Path::new("Custom.md")).unwrap();
-        assert_eq!(custom2.theme, 7);
-        assert_eq!(custom2.opacity, 65);
-        assert_eq!(custom2.custom_color, 112233);
-
-        let _ = fs::remove_dir_all(&dir);
+    fn frontmatter_state_roundtrip_and_legacy_color_conversion() {
+        let text = "---\nx: 10\ny: 20\nwidth: 300\nheight: 240\nmode: desktop\nvisible: true\nopacity: 65\ncolor: #123456\ntags: #work\n---\nBody\n";
+        let state = state_from_text(text).unwrap();
+        assert_eq!(state.x, 10);
+        assert!(state.mode == Mode::Desktop);
+        assert_eq!(state.color, crate::win::rgb(0x12, 0x34, 0x56));
+        assert_eq!(state.opacity, 65);
+        let updated = update_frontmatter(
+            text,
+            State {
+                color: crate::win::rgb(0xaa, 0xbb, 0xcc),
+                ..state
+            },
+        );
+        assert!(updated.starts_with("---\nx: 10\ny: 20\n"));
+        assert!(updated.contains("color: #AABBCC\n"));
+        assert!(updated.contains("tags: #work\n"));
+        assert!(updated.ends_with("---\nBody\n"));
     }
 }

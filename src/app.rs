@@ -747,6 +747,7 @@ impl App {
             return Ok(());
         }
         for (path, &hwnd) in &self.notes {
+            with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
             if let Some(state) = with_note(hwnd, |note| note.state) {
                 self.store.states.insert(path.clone(), state);
             }
@@ -1518,9 +1519,22 @@ fn apply_opacity(hwnd: HWND, opacity: u8, keep_layered: bool) {
     }
 }
 
+fn theme_color(theme: u8) -> u32 {
+    match theme {
+        1 => rgb(247, 247, 246),
+        2 => rgb(37, 39, 44),
+        3 => rgb(253, 230, 237),
+        4 => rgb(229, 245, 224),
+        5 => rgb(229, 239, 253),
+        6 => rgb(238, 229, 252),
+        _ => rgb(255, 246, 194),
+    }
+}
+
 pub fn set_note_theme(hwnd: HWND, theme: u8) {
+    let color = theme_color(theme);
     with_note(hwnd, |note| {
-        note.state.theme = theme.min(7);
+        note.state.color = color;
         unsafe {
             PostMessageW(note.controller, STATE_DIRTY, 0, 0);
             InvalidateRect(hwnd, null(), 0);
@@ -1530,8 +1544,7 @@ pub fn set_note_theme(hwnd: HWND, theme: u8) {
 
 pub fn set_note_custom_color(hwnd: HWND, color: u32) {
     with_note(hwnd, |note| {
-        note.state.custom_color = color & 0x00ff_ffff;
-        note.state.theme = 7;
+        note.state.color = color & 0x00ff_ffff;
         unsafe {
             PostMessageW(note.controller, STATE_DIRTY, 0, 0);
             InvalidateRect(hwnd, null(), 0);
@@ -2010,7 +2023,7 @@ fn paint(hwnd: HWND, note: &mut Note) {
         let dc = buffer.map_or(target, |(dc, _)| dc);
         let saved = unsafe { SaveDC(dc) };
         let rect = client_rect(hwnd);
-        let palette = Palette::for_note(note.state.theme, note.state.custom_color);
+        let palette = Palette::custom(note.state.color);
         let top = note.title_height();
         brushes.fill(dc, clip, palette.paper);
         if clip.top < top {
@@ -2053,13 +2066,7 @@ fn paint(hwnd: HWND, note: &mut Note) {
                 SelectObject(dc, GetStockObject(DC_PEN));
                 SetDCPenColor(dc, palette.muted);
                 SelectObject(dc, brushes.brush(palette.paper));
-                Ellipse(
-                    dc,
-                    dot_cx - dot_r,
-                    cy - dot_r,
-                    dot_cx + dot_r,
-                    cy + dot_r,
-                );
+                Ellipse(dc, dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r);
                 let arrow_x = color_left + scale(18, note.dpi);
                 let arrow_w = scale(6, note.dpi);
                 let arrow_h = scale(3, note.dpi);
@@ -2353,8 +2360,7 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
                         right: bottom_right.x,
                         bottom: bottom_right.y,
                     },
-                    note.state.theme,
-                    note.state.custom_color,
+                    note.state.color,
                     note.state.opacity,
                 ));
             }
@@ -2416,9 +2422,9 @@ fn click(hwnd: HWND, lp: LPARAM, double: bool) {
         }
         refresh_editor(hwnd, note, false, true);
     });
-    if let Some((dpi, anchor, theme, custom_color, opacity)) = open_appearance {
+    if let Some((dpi, anchor, color, opacity)) = open_appearance {
         if !appearance::was_recently_closed(hwnd) {
-            appearance::open(hwnd, dpi, anchor, theme, custom_color, opacity);
+            appearance::open(hwnd, dpi, anchor, color, opacity);
         }
         return;
     }
@@ -2452,7 +2458,7 @@ fn packed(x: i32, y: i32) -> LPARAM {
 }
 
 fn note_context(hwnd: HWND, x: i32, y: i32, pin_only: bool) {
-    let Some((mode, theme)) = with_note(hwnd, |note| (note.state.mode, note.state.theme)) else {
+    let Some((mode, color)) = with_note(hwnd, |note| (note.state.mode, note.state.color)) else {
         return;
     };
     let check = |value| {
@@ -2462,12 +2468,15 @@ fn note_context(hwnd: HWND, x: i32, y: i32, pin_only: bool) {
             MF_UNCHECKED
         }
     };
-    let theme_check = |value| {
-        if value == theme {
-            MF_CHECKED
+    let theme_check = |value: u8| {
+        let selected = if value == 7 {
+            ![0, 1, 2, 3, 4, 5, 6]
+                .into_iter()
+                .any(|theme| theme_color(theme) == color)
         } else {
-            MF_UNCHECKED
-        }
+            theme_color(value) == color
+        };
+        if selected { MF_CHECKED } else { MF_UNCHECKED }
     };
     let mut items = vec![
         (30, "Desktop only", check(Mode::Desktop)),
@@ -2500,7 +2509,7 @@ fn note_context(hwnd: HWND, x: i32, y: i32, pin_only: bool) {
 
 fn note_command(hwnd: HWND, command: u32) {
     if command == 57 {
-        if let Some(initial) = with_note(hwnd, |note| note.state.custom_color)
+        if let Some(initial) = with_note(hwnd, |note| note.state.color)
             && let Some(color) = appearance::pick_custom_color(hwnd, initial)
         {
             set_note_custom_color(hwnd, color);
@@ -2530,7 +2539,9 @@ fn note_command(hwnd: HWND, command: u32) {
                     return Ok(());
                 }
                 THEME..=56 => {
-                    note.state.theme = (command - THEME) as u8;
+                    note.state.color = match command - THEME {
+                        _ => theme_color((command - THEME) as u8),
+                    };
                     unsafe {
                         PostMessageW(note.controller, STATE_DIRTY, 0, 0);
                         InvalidateRect(hwnd, null(), 0);

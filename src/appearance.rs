@@ -1,5 +1,5 @@
 use crate::{
-    app,
+    app, editor,
     editor::{draw_text, mix_color},
     storage::{DEFAULT_CUSTOM_COLOR, MIN_OPACITY},
     win::*,
@@ -18,8 +18,8 @@ use windows_sys::{
         UI::{
             Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW},
             Input::KeyboardAndMouse::{
-                GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DOWN,
-                VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
+                GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_ESCAPE,
+                VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -103,8 +103,7 @@ thread_local! {
 struct Popup {
     note: HWND,
     dpi: u32,
-    theme: u8,
-    custom_color: u32,
+    color: u32,
     opacity: u8,
     hover_swatch: Option<usize>,
     dragging_slider: bool,
@@ -172,14 +171,7 @@ pub fn was_recently_closed(note: HWND) -> bool {
     })
 }
 
-pub fn open(
-    note: HWND,
-    dpi: u32,
-    anchor: RECT,
-    theme: u8,
-    custom_color: u32,
-    opacity: u8,
-) {
+pub fn open(note: HWND, dpi: u32, anchor: RECT, color: u32, opacity: u8) {
     let previous = ACTIVE.with(|cell| {
         let mut active = cell.borrow_mut();
         active.closed = None;
@@ -226,8 +218,7 @@ pub fn open(
     let state = Box::into_raw(Box::new(RefCell::new(Popup {
         note,
         dpi,
-        theme,
-        custom_color,
+        color,
         opacity: opacity.clamp(MIN_OPACITY, 100),
         hover_swatch: None,
         dragging_slider: false,
@@ -387,18 +378,13 @@ impl Metrics {
     }
 
     fn thumb_x(&self, opacity: u8) -> f32 {
-        let t = f32::from(opacity.clamp(MIN_OPACITY, 100) - MIN_OPACITY)
-            / f32::from(100 - MIN_OPACITY);
+        let t =
+            f32::from(opacity.clamp(MIN_OPACITY, 100) - MIN_OPACITY) / f32::from(100 - MIN_OPACITY);
         self.track_left + t * (self.track_right - self.track_left)
     }
 }
 
-unsafe extern "system" fn popup_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_NCCREATE => unsafe {
             let params = (*(lp as *const CREATESTRUCTW)).lpCreateParams;
@@ -463,8 +449,8 @@ unsafe extern "system" fn popup_proc(
                     step
                 };
                 let update = with_popup(hwnd, |popup| {
-                    let next = (i32::from(popup.opacity) + delta)
-                        .clamp(i32::from(MIN_OPACITY), 100) as u8;
+                    let next =
+                        (i32::from(popup.opacity) + delta).clamp(i32::from(MIN_OPACITY), 100) as u8;
                     if next != popup.opacity {
                         popup.opacity = next;
                         unsafe {
@@ -525,14 +511,14 @@ unsafe extern "system" fn popup_proc(
                 if let Some(index) = metrics.hit_swatch(x, y) {
                     if index < PASTEL_SWATCHES.len() {
                         let theme = PASTEL_SWATCHES[index].theme;
-                        popup.theme = theme;
+                        popup.color = editor::Palette::theme(theme).paper;
                         unsafe {
                             InvalidateRect(hwnd, null(), 0);
                         }
                         return Action::Pastel(popup.note, theme);
                     }
                     popup.picking_color = true;
-                    return Action::Custom(popup.note, popup.custom_color);
+                    return Action::Custom(popup.note, popup.color);
                 }
                 if metrics.hit_slider(x, y) {
                     popup.dragging_slider = true;
@@ -774,11 +760,11 @@ fn paint_popup(hwnd: HWND, popup: &Popup) {
             (
                 swatch.fill,
                 swatch.border,
-                popup.theme == swatch.theme,
+                popup.color == crate::editor::Palette::theme(swatch.theme).paper,
                 false,
             )
         } else {
-            let custom = popup.custom_color & 0x00ff_ffff;
+            let custom = popup.color & 0x00ff_ffff;
             let (r, g, b) = color_parts(custom);
             let luma = (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000;
             let rim = if luma < 128 {
@@ -786,7 +772,14 @@ fn paint_popup(hwnd: HWND, popup: &Popup) {
             } else {
                 mix_color(custom, rgb(0, 0, 0), 38)
             };
-            (custom, rim, popup.theme == 7, true)
+            (
+                custom,
+                rim,
+                !PASTEL_SWATCHES
+                    .iter()
+                    .any(|swatch| editor::Palette::theme(swatch.theme).paper == custom),
+                true,
+            )
         };
 
         if selected {

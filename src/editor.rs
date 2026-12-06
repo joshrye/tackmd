@@ -586,13 +586,6 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn for_note(id: u8, custom_color: u32) -> Self {
-        if id == 7 {
-            return Self::custom(custom_color);
-        }
-        Self::theme(id)
-    }
-
     pub fn custom(color: u32) -> Self {
         let color = color & 0x00ff_ffff;
         let r = color & 0xff;
@@ -617,7 +610,8 @@ impl Palette {
             }
         } else {
             let default_selection = rgb(180, 213, 248);
-            let close = (r as i32 - 180).abs() + (g as i32 - 213).abs() + (b as i32 - 248).abs() < 60;
+            let close =
+                (r as i32 - 180).abs() + (g as i32 - 213).abs() + (b as i32 - 248).abs() < 60;
             Self {
                 paper: color,
                 title: mix_color(color, rgb(0, 0, 0), 22),
@@ -1333,17 +1327,17 @@ mod tests {
 
     #[test]
     fn custom_palette_adapts_contrast() {
-        let dark = Palette::for_note(7, rgb(30, 32, 38));
+        let dark = Palette::custom(rgb(30, 32, 38));
         assert_eq!(dark.paper, rgb(30, 32, 38));
         assert_eq!(dark.text, rgb(239, 240, 243));
         assert_ne!(dark.title, dark.paper);
 
-        let light = Palette::for_note(7, rgb(245, 230, 210));
+        let light = Palette::custom(rgb(245, 230, 210));
         assert_eq!(light.paper, rgb(245, 230, 210));
         assert_eq!(light.text, rgb(41, 41, 40));
         assert_ne!(light.title, light.paper);
 
-        let purple = Palette::for_note(6, 0);
+        let purple = Palette::theme(6);
         assert_eq!(purple.paper, rgb(238, 229, 252));
         assert_eq!(purple.text, rgb(41, 41, 40));
     }

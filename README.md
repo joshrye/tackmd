@@ -17,9 +17,9 @@ Open the tray menu to create a note, show or hide notes, or change settings. Pre
 
 Select a note in the manager and choose **Edit tags**. Enter tags separated by spaces or commas. A note can have several tags, and tags are case-insensitive. Use the left-hand list to see all notes, untagged notes, or notes with a particular tag. Combine title words and tags in the search field, for example `sprint #work #urgent`. A note created while a tag is selected inherits that tag.
 
-Tags are stored in the first line of each Markdown file, for example `Tags: #work #urgent`. You can also edit that line in the note or in an external Markdown editor. Clearing the tags removes the line.
+Tags and note state are stored in Markdown frontmatter, for example `tags: #work #urgent`. You can also edit that frontmatter in an external Markdown editor. Clearing the tags removes the field.
 
-Notes default to `Documents\tackmd`. Settings can change the storage location. tackmd reads `.md` files directly in that location. To bring a note from an older subdirectory into the manager, move its Markdown file into the storage location and keep any referenced images alongside it at the paths used by the note. Window positions, pin modes, colors, and visibility are stored in `%LOCALAPPDATA%\tackmd\state.ini`. Pasted images are saved in `.assets` next to the notes. If an external editor changes a file while the note has unsaved edits, tackmd saves the local edits as a separate Markdown file.
+Notes default to `Documents\tackmd`. Settings can change the storage location. tackmd reads `.md` files directly in that location. To bring a note from an older subdirectory into the manager, move its Markdown file into the storage location and keep any referenced images alongside it at the paths used by the note. Window positions, pin modes, colors, opacity, and visibility are stored in each note’s Markdown frontmatter. Pasted images are saved in `.assets` next to the notes. If an external editor changes a file while the note has unsaved edits, tackmd saves the local edits as a separate Markdown file.
 
 ## Measure memory
 
