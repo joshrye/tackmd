@@ -752,6 +752,36 @@ fn make_font(height_px: i32, weight: i32) -> HFONT {
     }
 }
 
+fn font_line_height(font: HFONT, fallback: i32) -> i32 {
+    if font.is_null() {
+        return fallback;
+    }
+    unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return fallback;
+        }
+        let prev = SelectObject(dc, font);
+        let mut tm = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(dc, &mut tm) != 0;
+        SelectObject(dc, prev);
+        ReleaseDC(null_mut(), dc);
+        if ok && tm.tmHeight > 0 {
+            tm.tmHeight
+        } else {
+            fallback
+        }
+    }
+}
+
+fn centered_edit_bounds(box_rect: RECT, font: HFONT, dpi: u32) -> (i32, i32) {
+    let box_h = (box_rect.bottom - box_rect.top).max(1);
+    // Size the EDIT control to the font's full tmHeight so its CS_PARENTDC caret stays within WS_CLIPCHILDREN bounds.
+    let edit_h = font_line_height(font, scale(20, dpi)).min(box_h);
+    let top = box_rect.top + (box_h - edit_h) / 2;
+    (top, edit_h)
+}
+
 struct Manager {
     root: PathBuf,
     notes: Vec<NoteEntry>,
@@ -1656,11 +1686,12 @@ fn recompute_layout_for(state: &mut Manager, w: i32, h: i32, dpi: u32) -> RECT {
             right: search_right,
             bottom: s(40),
         };
+        let (edit_top, edit_h) = centered_edit_bounds(l.search_box, state.fonts.ui, dpi);
         l.search_edit = RECT {
             left: search_left + s(30),
-            top: s(15),
+            top: edit_top,
             right: (l.search_clear.left - s(2)).max(search_left + s(32)),
-            bottom: s(33),
+            bottom: edit_top + edit_h,
         };
 
         let body_top = toolbar_h + 1;
@@ -5892,6 +5923,13 @@ fn form_state(hwnd: HWND) -> Option<&'static RefCell<Form>> {
 fn form_layout(hwnd: HWND) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let s = |value| scale(value, dpi);
+    let ui_font = form_visuals(hwnd)
+        .map(|vis| {
+            let mut vis = vis.borrow_mut();
+            vis.fonts.ensure(dpi);
+            vis.fonts.ui
+        })
+        .unwrap_or(null_mut());
     let rect = client_rect(hwnd);
     let settings = !item(hwnd, BROWSE).is_null();
     let pad_x = s(20);
@@ -5938,14 +5976,15 @@ fn form_layout(hwnd: HWND) {
         vis.footer_top = footer_top;
     }
 
+    let (value_top, value_h) = centered_edit_bounds(input_rect, ui_font, dpi);
     move_control(hwnd, LABEL, pad_x, top, rect.right - pad_x * 2, s(20));
     move_control(
         hwnd,
         VALUE,
         input_rect.left + s(10),
-        input_rect.top + s(7),
+        value_top,
         input_rect.right - input_rect.left - s(20),
-        s(18),
+        value_h,
     );
     if settings {
         move_control(
@@ -5988,13 +6027,14 @@ fn form_layout(hwnd: HWND) {
             stepper_btn_w,
             input_h,
         );
+        let (preview_top, preview_h) = centered_edit_bounds(preview_input_rect, ui_font, dpi);
         move_control(
             hwnd,
             PREVIEW_LINES,
             preview_input_rect.left + s(6),
-            preview_input_rect.top + s(7),
+            preview_top,
             stepper_edit_w - s(12),
-            s(18),
+            preview_h,
         );
         move_control(
             hwnd,
@@ -7974,6 +8014,121 @@ mod tests {
             }
             DestroyWindow(hwnd);
             UnregisterClassW(class, hinstance);
+        }
+    }
+
+    #[test]
+    fn search_edit_encloses_caret_across_dpis() {
+        let mut state = Manager::default();
+        for dpi in [96, 120, 134, 141, 142, 144, 168, 192] {
+            let edit = recompute_layout_for(&mut state, scale(860, dpi), scale(600, dpi), dpi);
+            let box_rect = state.layout.search_box;
+            let line_h = font_line_height(state.fonts.ui, 0);
+            assert!(line_h > 0);
+            assert!(edit.top >= box_rect.top, "dpi={dpi}: edit.top < box.top");
+            assert!(
+                edit.bottom <= box_rect.bottom,
+                "dpi={dpi}: edit.bottom > box.bottom"
+            );
+            assert!(
+                edit.bottom - edit.top >= line_h,
+                "dpi={dpi}: edit height {} < line height {line_h}",
+                edit.bottom - edit.top
+            );
+        }
+    }
+
+    #[test]
+    fn edit_controls_enclose_caret_without_clipping() {
+        let assert_caret_inside = |edit: HWND, label: &str| unsafe {
+            let mut fmt = RECT::default();
+            SendMessageW(edit, EM_GETRECT, 0, &mut fmt as *mut RECT as LPARAM);
+            SendMessageW(edit, WM_SETFOCUS, 0, 0);
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let tid = GetWindowThreadProcessId(edit, null_mut());
+            assert_ne!(
+                GetGUIThreadInfo(tid, &mut info),
+                0,
+                "{label}: GetGUIThreadInfo"
+            );
+            let rc = client_rect(edit);
+            assert!(
+                info.rcCaret.bottom > info.rcCaret.top,
+                "{label}: caret height should be positive"
+            );
+            assert!(
+                info.rcCaret.top >= 0 && info.rcCaret.bottom <= rc.bottom,
+                "{label}: caret {:?} overflows edit client rect {:?}",
+                (info.rcCaret.top, info.rcCaret.bottom),
+                (rc.top, rc.bottom)
+            );
+            assert!(
+                fmt.bottom >= info.rcCaret.bottom,
+                "{label}: EM_GETRECT bottom {} < caret bottom {}",
+                fmt.bottom,
+                info.rcCaret.bottom
+            );
+            SendMessageW(edit, WM_KILLFOCUS, 0, 0);
+        };
+
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let mgr_class = w!("tackmd.CaretManagerTest");
+        let mgr_spec = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(manager_proc),
+            hInstance: hinstance,
+            lpszClassName: mgr_class,
+            ..Default::default()
+        };
+        unsafe {
+            assert_ne!(RegisterClassW(&mgr_spec), 0);
+        }
+        let mgr_hwnd = create_manager_window(mgr_class);
+        assert!(!mgr_hwnd.is_null());
+        assert_caret_inside(item(mgr_hwnd, FILTER), "manager FILTER");
+        unsafe {
+            DestroyWindow(mgr_hwnd);
+            UnregisterClassW(mgr_class, hinstance);
+        }
+
+        let form_class = w!("tackmd.CaretFormTest");
+        let form_spec = WNDCLASSW {
+            lpfnWndProc: Some(form_proc),
+            hInstance: hinstance,
+            lpszClassName: form_class,
+            ..Default::default()
+        };
+        unsafe {
+            assert_ne!(RegisterClassW(&form_spec), 0);
+        }
+        let mut form_state_box = Box::new(RefCell::new(Form {
+            initial: "C:\\Notes".to_owned(),
+            label: "Note storage location".to_owned(),
+            options: Some(SettingsOptions {
+                resistant: false,
+                normal_taskbar: true,
+                preview_lines: storage::DEFAULT_PREVIEW_LINES,
+            }),
+            result: None,
+            done: false,
+        }));
+        let form_hwnd = create_dialog_window(
+            form_class,
+            "Settings",
+            null_mut(),
+            SETTINGS_DIALOG_W,
+            SETTINGS_DIALOG_H,
+            (&mut *form_state_box as *mut RefCell<Form>).cast(),
+        );
+        assert!(!form_hwnd.is_null());
+        assert_caret_inside(item(form_hwnd, VALUE), "form VALUE");
+        assert_caret_inside(item(form_hwnd, PREVIEW_LINES), "form PREVIEW_LINES");
+        unsafe {
+            DestroyWindow(form_hwnd);
+            UnregisterClassW(form_class, hinstance);
         }
     }
 }
