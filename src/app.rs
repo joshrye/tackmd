@@ -305,6 +305,7 @@ fn registration(class: *const u16, procedure: WNDPROC, style: u32) -> io::Result
             style,
             lpfnWndProc: procedure,
             hInstance: GetModuleHandleW(null()),
+            hIcon: LoadIconW(GetModuleHandleW(null()), APP_ICON),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             lpszClassName: class,
             ..Default::default()
@@ -809,7 +810,7 @@ impl App {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: TRAY,
-            hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+            hIcon: unsafe { LoadIconW(GetModuleHandleW(null()), APP_ICON) },
             ..Default::default()
         };
         let tip = wide("tackmd");

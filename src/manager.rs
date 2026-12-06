@@ -54,6 +54,7 @@ pub fn register() -> io::Result<()> {
         let spec = WNDCLASSW {
             lpfnWndProc: Some(proc),
             hInstance: unsafe { GetModuleHandleW(null()) },
+            hIcon: unsafe { LoadIconW(GetModuleHandleW(null()), crate::win::APP_ICON) },
             hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
             hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
             lpszClassName: class,

@@ -1,6 +1,8 @@
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null_mut};
 use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
 
+pub const APP_ICON: *const u16 = 1 as *const u16;
+
 pub fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
 }
