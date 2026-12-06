@@ -151,23 +151,19 @@ pub fn open() {
     };
     if !existing.is_null() {
         unsafe {
-            ShowWindow(existing, SW_RESTORE);
+            if IsIconic(existing) != 0 {
+                ShowWindow(existing, SW_RESTORE);
+            } else {
+                ShowWindow(existing, SW_SHOW);
+            }
             SetForegroundWindow(existing);
         }
         return;
     }
-    let owner = with_app(|app| app.controller).unwrap();
-    let window = create_window(
-        MANAGER,
-        "tackmd · Note manager",
-        owner,
-        860,
-        600,
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        null(),
-    );
+    let controller = with_app(|app| app.controller).unwrap();
+    let window = create_manager_window(MANAGER);
     if window.is_null() {
-        error(owner, last_error());
+        error(controller, last_error());
         return;
     }
     apply_dark_chrome(window);
@@ -176,6 +172,49 @@ pub fn open() {
     unsafe {
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
+    }
+}
+
+fn create_manager_window(class: *const u16) -> HWND {
+    // Keep the manager unowned and flagged as an app window so it always shows a taskbar icon,
+    // independent of the normal-mode note taskbar setting.
+    let title = wide("tackmd · Note manager");
+    let mut cursor = POINT::default();
+    unsafe {
+        GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info);
+        let area = info.rcWork;
+        let mut dpi_x = 96;
+        let mut dpi_y = 96;
+        windows_sys::Win32::UI::HiDpi::GetDpiForMonitor(
+            monitor,
+            windows_sys::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
+            &mut dpi_x,
+            &mut dpi_y,
+        );
+        let width = scale(860, dpi_x);
+        let height = scale(600, dpi_y);
+        let x = area.left + (area.right - area.left - width).max(0) / 2;
+        let y = area.top + (area.bottom - area.top - height).max(0) / 2;
+        CreateWindowExW(
+            WS_EX_CONTROLPARENT | WS_EX_APPWINDOW,
+            class,
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            x,
+            y,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
     }
 }
 
@@ -319,55 +358,6 @@ fn create_dialog_window(
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, 0);
         }
         hwnd
-    }
-}
-
-fn create_window(
-    class: *const u16,
-    title: &str,
-    owner: HWND,
-    width: i32,
-    height: i32,
-    style: u32,
-    params: *const c_void,
-) -> HWND {
-    let title = wide(title);
-    let mut cursor = POINT::default();
-    unsafe {
-        GetCursorPos(&mut cursor);
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(monitor, &mut info);
-        let area = info.rcWork;
-        let mut dpi_x = 96;
-        let mut dpi_y = 96;
-        windows_sys::Win32::UI::HiDpi::GetDpiForMonitor(
-            monitor,
-            windows_sys::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
-            &mut dpi_x,
-            &mut dpi_y,
-        );
-        let width = scale(width, dpi_x);
-        let height = scale(height, dpi_y);
-        let x = area.left + (area.right - area.left - width).max(0) / 2;
-        let y = area.top + (area.bottom - area.top - height).max(0) / 2;
-        CreateWindowExW(
-            WS_EX_CONTROLPARENT,
-            class,
-            title.as_ptr(),
-            style,
-            x,
-            y,
-            width,
-            height,
-            owner,
-            null_mut(),
-            GetModuleHandleW(null()),
-            params,
-        )
     }
 }
 
@@ -5658,5 +5648,34 @@ mod tests {
         state.sort = SortOrder::OpenFirst;
         sort_visible(&mut state);
         assert_eq!(titles(&state), vec!["Gamma", "Beta", "alpha", "Delta"]);
+    }
+
+    #[test]
+    fn manager_window_always_has_taskbar_styles() {
+        let class = w!("tackmd.ManagerTaskbarTest");
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let spec = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(manager_proc),
+            hInstance: hinstance,
+            hIcon: unsafe { LoadIconW(hinstance, crate::win::APP_ICON) },
+            lpszClassName: class,
+            ..Default::default()
+        };
+        unsafe {
+            assert_ne!(RegisterClassW(&spec), 0);
+        }
+        let hwnd = create_manager_window(class);
+        assert!(!hwnd.is_null());
+        unsafe {
+            assert!(GetWindow(hwnd, GW_OWNER).is_null());
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            assert_ne!(ex & WS_EX_APPWINDOW, 0);
+            assert_eq!(ex & WS_EX_TOOLWINDOW, 0);
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            assert_ne!(style & WS_MINIMIZEBOX, 0);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class, hinstance);
+        }
     }
 }

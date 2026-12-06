@@ -447,7 +447,7 @@ fn start() -> io::Result<()> {
     if initialized.is_ok() {
         message_loop();
     }
-    APP.with(|cell| {
+    let manager = APP.with(|cell| {
         if let Some(mut app) = cell.borrow_mut().take() {
             app.remove_tray();
             if !app.foreground_hook.is_null() {
@@ -466,9 +466,15 @@ fn start() -> io::Result<()> {
                     let _ = fs::remove_dir_all(resolved);
                 }
             }
+            app.manager
+        } else {
+            null_mut()
         }
     });
     unsafe {
+        if !manager.is_null() {
+            DestroyWindow(manager);
+        }
         DestroyWindow(controller);
     }
     initialized
