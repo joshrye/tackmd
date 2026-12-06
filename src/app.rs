@@ -608,7 +608,7 @@ impl App {
             .to_string_lossy()
             .into_owned();
         let caption = wide(&title);
-        let mut state = self.store.states.get(relative).copied().unwrap_or_default();
+        let mut state = storage::state_from_text(&text).unwrap_or_default();
         let dpi = unsafe { GetDpiForSystem() }.max(96);
         if state.x == i32::MIN || !on_monitor(state) {
             let work = work_area();
@@ -709,7 +709,8 @@ impl App {
             Ok::<_, io::Error>(note.state)
         })
         .unwrap()?;
-        self.store.states.insert(relative.to_owned(), state);
+        self.store.save_state(relative, state)?;
+        self.store.states.remove(relative);
         self.notes.remove(relative);
         destroy_note(hwnd);
         GDI.with(|cell| cell.borrow_mut().images.hide(hwnd));

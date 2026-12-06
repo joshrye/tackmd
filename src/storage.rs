@@ -103,13 +103,17 @@ impl Store {
         Ok(this)
     }
 
+    pub fn save_state(&self, path: &Path, state: State) -> io::Result<()> {
+        let file = self.root.join(path);
+        let text = fs::read_to_string(&file)?;
+        atomic_write(&file, update_frontmatter(&text, state).as_bytes())
+    }
+
     pub fn save_states(&self) -> io::Result<()> {
         for (path, state) in &self.states {
-            let file = self.root.join(path);
-            let Ok(text) = fs::read_to_string(&file) else {
-                continue;
-            };
-            atomic_write(&file, update_frontmatter(&text, *state).as_bytes())?;
+            if self.root.join(path).is_file() {
+                self.save_state(path, *state)?;
+            }
         }
         Ok(())
     }
