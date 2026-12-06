@@ -31,6 +31,8 @@ pub enum Mode {
 
 pub const DEFAULT_CUSTOM_COLOR: u32 = crate::win::rgb(255, 246, 194);
 pub const MIN_OPACITY: u8 = 20;
+pub const DEFAULT_PREVIEW_LINES: u8 = 2;
+pub const MAX_PREVIEW_LINES: u8 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
@@ -66,6 +68,16 @@ pub struct Store {
     pub saved_tags: Vec<String>,
     pub resistant: bool,
     pub normal_taskbar: bool,
+    pub preview_lines: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Config {
+    root: Option<PathBuf>,
+    resistant: bool,
+    normal_taskbar: bool,
+    preview_lines: u8,
+    saved_tags: Vec<String>,
 }
 
 fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
@@ -82,7 +94,7 @@ fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     }
 }
 
-fn parse_config(config: &str) -> (Option<PathBuf>, bool, bool, Vec<String>) {
+fn parse_config(config: &str) -> Config {
     let root = config
         .lines()
         .find_map(|line| line.strip_prefix("root="))
@@ -90,12 +102,25 @@ fn parse_config(config: &str) -> (Option<PathBuf>, bool, bool, Vec<String>) {
         .map(PathBuf::from);
     let normal_taskbar = !config.lines().any(|line| line == "normal_taskbar=0");
     let resistant = !normal_taskbar || config.lines().any(|line| line == "normal_resistant=1");
+    let preview_lines = config
+        .lines()
+        .find_map(|line| line.strip_prefix("preview_lines="))
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .map_or(DEFAULT_PREVIEW_LINES, |lines| {
+            lines.min(u32::from(MAX_PREVIEW_LINES)) as u8
+        });
     let saved_tags = config
         .lines()
         .find_map(|line| line.strip_prefix("tags="))
         .and_then(|value| crate::tags::parse(value).ok())
         .unwrap_or_default();
-    (root, resistant, normal_taskbar, saved_tags)
+    Config {
+        root,
+        resistant,
+        normal_taskbar,
+        preview_lines,
+        saved_tags,
+    }
 }
 
 fn write_config(
@@ -103,13 +128,15 @@ fn write_config(
     root: &Path,
     resistant: bool,
     normal_taskbar: bool,
+    preview_lines: u8,
     saved_tags: &[String],
 ) -> io::Result<()> {
     let mut content = format!(
-        "root={}\nnormal_resistant={}\nnormal_taskbar={}\n",
+        "root={}\nnormal_resistant={}\nnormal_taskbar={}\npreview_lines={}\n",
         root.display(),
         u8::from(resistant),
         u8::from(normal_taskbar),
+        preview_lines,
     );
     if !saved_tags.is_empty() {
         content.push_str("tags=");
@@ -124,8 +151,8 @@ impl Store {
         let dir = known_folder(&FOLDERID_LocalAppData)?.join("tackmd");
         fs::create_dir_all(&dir)?;
         let config = read_optional(&dir.join("config.ini"))?;
-        let (configured_root, resistant, normal_taskbar, saved_tags) = parse_config(&config);
-        let root = match configured_root {
+        let parsed = parse_config(&config);
+        let root = match parsed.root {
             Some(root) => root,
             None => known_folder(&FOLDERID_Documents)?.join("tackmd"),
         };
@@ -134,9 +161,10 @@ impl Store {
             root,
             dir,
             states: BTreeMap::new(),
-            saved_tags,
-            resistant,
-            normal_taskbar,
+            saved_tags: parsed.saved_tags,
+            resistant: parsed.resistant,
+            normal_taskbar: parsed.normal_taskbar,
+            preview_lines: parsed.preview_lines,
         };
         for path in note_files(&this.root)? {
             if let Ok(text) = fs::read_to_string(this.root.join(&path)) {
@@ -160,8 +188,10 @@ impl Store {
         root: PathBuf,
         resistant: bool,
         normal_taskbar: bool,
+        preview_lines: u8,
     ) -> io::Result<()> {
         let resistant = resistant || !normal_taskbar;
+        let preview_lines = preview_lines.min(MAX_PREVIEW_LINES);
         if !root.is_absolute() || root.to_string_lossy().contains(['\r', '\n']) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -172,9 +202,17 @@ impl Store {
         let states = (self.root != root)
             .then(|| load_note_states(&root))
             .transpose()?;
-        write_config(&self.dir, &root, resistant, normal_taskbar, &self.saved_tags)?;
+        write_config(
+            &self.dir,
+            &root,
+            resistant,
+            normal_taskbar,
+            preview_lines,
+            &self.saved_tags,
+        )?;
         self.resistant = resistant;
         self.normal_taskbar = normal_taskbar;
+        self.preview_lines = preview_lines;
         if let Some(states) = states {
             self.root = root;
             self.states = states;
@@ -188,6 +226,7 @@ impl Store {
             &self.root,
             self.resistant,
             self.normal_taskbar,
+            self.preview_lines,
             &saved_tags,
         )?;
         self.saved_tags = saved_tags;
@@ -600,6 +639,7 @@ impl Store {
             saved_tags: Vec::new(),
             resistant: false,
             normal_taskbar: true,
+            preview_lines: DEFAULT_PREVIEW_LINES,
         }
     }
 }
@@ -631,12 +671,12 @@ mod tests {
 
     #[test]
     fn config_roundtrip_defaults_normal_taskbar_on() {
-        let (root, resistant, normal_taskbar, saved_tags) =
-            parse_config("root=C:\\Notes\nnormal_resistant=1\ntags=work,scratchpad\n");
-        assert_eq!(root, Some(PathBuf::from("C:\\Notes")));
-        assert!(resistant);
-        assert!(normal_taskbar);
-        assert_eq!(saved_tags, vec!["work", "scratchpad"]);
+        let parsed = parse_config("root=C:\\Notes\nnormal_resistant=1\ntags=work,scratchpad\n");
+        assert_eq!(parsed.root, Some(PathBuf::from("C:\\Notes")));
+        assert!(parsed.resistant);
+        assert!(parsed.normal_taskbar);
+        assert_eq!(parsed.preview_lines, DEFAULT_PREVIEW_LINES);
+        assert_eq!(parsed.saved_tags, vec!["work", "scratchpad"]);
 
         let dir = std::env::temp_dir().join(format!("tackmd-cfg-{}", std::process::id()));
         let notes = dir.join("notes");
@@ -648,22 +688,42 @@ mod tests {
             saved_tags: vec!["scratchpad".to_owned()],
             resistant: false,
             normal_taskbar: true,
+            preview_lines: DEFAULT_PREVIEW_LINES,
         };
-        store.configure(notes.clone(), false, false).unwrap();
+        store.configure(notes.clone(), false, false, 5).unwrap();
         let saved = fs::read_to_string(dir.join("config.ini")).unwrap();
         assert_eq!(
             parse_config(&saved),
-            (
-                Some(notes),
-                true,
-                false,
-                vec!["scratchpad".to_owned()]
-            ),
+            Config {
+                root: Some(notes),
+                resistant: true,
+                normal_taskbar: false,
+                preview_lines: 5,
+                saved_tags: vec!["scratchpad".to_owned()],
+            },
             "unexpected config.ini contents: {saved}"
         );
         assert_eq!(
             parse_config("root=C:\\Notes\nnormal_taskbar=0\n"),
-            (Some(PathBuf::from("C:\\Notes")), true, false, Vec::new())
+            Config {
+                root: Some(PathBuf::from("C:\\Notes")),
+                resistant: true,
+                normal_taskbar: false,
+                preview_lines: DEFAULT_PREVIEW_LINES,
+                saved_tags: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_config("preview_lines=0\n").preview_lines,
+            0
+        );
+        assert_eq!(
+            parse_config("preview_lines=999\n").preview_lines,
+            MAX_PREVIEW_LINES
+        );
+        assert_eq!(
+            parse_config("preview_lines=abc\n").preview_lines,
+            DEFAULT_PREVIEW_LINES
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -52,13 +52,27 @@ const FORM_VISUALS_PROP: *const u16 = w!("tackmd.FormVisuals");
 const REFRESH: u32 = WM_APP + 20;
 const REFRESH_TIMER: usize = 20;
 
-const CARD_HEIGHT_DIP: i32 = 118;
 const FILTER: u16 = 101;
 const VALUE: u16 = 120;
 const BROWSE: u16 = 121;
 const CHECK: u16 = 122;
 const LABEL: u16 = 123;
 const TASKBAR_CHECK: u16 = 124;
+const PREVIEW_LABEL: u16 = 125;
+const PREVIEW_MINUS: u16 = 126;
+const PREVIEW_LINES: u16 = 127;
+const PREVIEW_PLUS: u16 = 128;
+const SETTINGS_DIALOG_W: i32 = 540;
+const SETTINGS_DIALOG_H: i32 = 268;
+
+fn card_height(preview_lines: u8, dpi: u32) -> i32 {
+    let s = |v| scale(v, dpi);
+    if preview_lines == 0 {
+        s(72)
+    } else {
+        s(66) + i32::from(preview_lines) * s(19) + s(14)
+    }
+}
 
 // Dark UI palette matching the tackmd Note manager visual design.
 const BG_TOOLBAR: u32 = rgb(32, 32, 35);
@@ -725,6 +739,7 @@ struct Manager {
     brushes: Brushes,
     orig_edit_proc: Option<WNDPROCFunction>,
     custom_colors: [u32; 16],
+    preview_lines: u8,
 }
 
 impl Default for Manager {
@@ -750,6 +765,7 @@ impl Default for Manager {
             icons: Icons::default(),
             brushes: Brushes::default(),
             orig_edit_proc: None,
+            preview_lines: storage::DEFAULT_PREVIEW_LINES,
             custom_colors: [
                 rgb(255, 246, 194),
                 rgb(229, 245, 224),
@@ -888,6 +904,8 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     match msg {
         WM_CREATE => {
             let mut manager = Manager::default();
+            manager.preview_lines = with_app(|app| app.store.preview_lines)
+                .unwrap_or(storage::DEFAULT_PREVIEW_LINES);
             let search = child(
                 hwnd,
                 w!("EDIT"),
@@ -1132,7 +1150,16 @@ fn invalidate_search(hwnd: HWND) {
 }
 
 fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
-    let Some((root, saved_tags)) = with_app(|app| (app.store.root.clone(), app.store.saved_tags.clone())) else {
+    unsafe {
+        KillTimer(hwnd, REFRESH_TIMER);
+    }
+    let Some((root, saved_tags, preview_lines)) = with_app(|app| {
+        (
+            app.store.root.clone(),
+            app.store.saved_tags.clone(),
+            app.store.preview_lines,
+        )
+    }) else {
         return;
     };
     let paths = match storage::note_files(&root) {
@@ -1160,7 +1187,7 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
                 .or_else(|| storage::state_from_text(&text).map(|s| s.color))
                 .unwrap_or(DEFAULT_CUSTOM_COLOR);
             let tags = tags::from_text(&text);
-            let preview = extract_preview(&text);
+            let preview = extract_preview(&text, preview_lines);
             let modified = fs::metadata(&full).ok().and_then(|m| m.modified().ok());
             let timestamp = modified
                 .map(|t| format_timestamp(t, now))
@@ -1224,6 +1251,7 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
         if !active_exists {
             state.active_tag = TagFilter::All;
         }
+        state.preview_lines = preview_lines;
         state.notes = notes;
         if let Some(path) = select_path {
             state.selected.clear();
@@ -1448,7 +1476,7 @@ fn recompute_layout_for(state: &mut Manager, w: i32, h: i32, dpi: u32) -> RECT {
         let avail_w = (l.grid_rect.right - l.grid_rect.left - pad_x * 2 - scroll_gutter).max(s(180));
         let cols = (((avail_w + gap) / (s(220) + gap)).clamp(1, 5)) as usize;
         let card_w = (avail_w - (cols as i32 - 1) * gap) / cols as i32;
-        let card_h = s(CARD_HEIGHT_DIP);
+        let card_h = card_height(state.preview_lines, dpi);
 
         let rows = if state.visible.is_empty() {
             0
@@ -2062,7 +2090,7 @@ fn ensure_focus_visible(hwnd: HWND) {
         };
         let cols = state.layout.grid_cols.max(1);
         let row = vis_idx / cols;
-        let card_h = s(CARD_HEIGHT_DIP);
+        let card_h = card_height(state.preview_lines, dpi);
         let gap = s(12);
         let pad_top = s(4);
         let pad_bottom = s(16);
@@ -3208,21 +3236,24 @@ fn render_manager(
                     DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
                 );
 
-                // Card Body Preview (clean 2 lines with ellipsis on overflow)
-                let body_color = mix_color(palette.text, palette.paper, 16);
-                draw_two_line_preview(
-                    dc,
-                    state.fonts.card_body,
-                    &note.preview,
-                    RECT {
-                        left: card.rect.left + pad_x,
-                        top: card.rect.top + s(66),
-                        right: card.rect.right - pad_x,
-                        bottom: card.rect.bottom - s(8),
-                    },
-                    body_color,
-                    dpi,
-                );
+                if state.preview_lines > 0 {
+                    // Card Body Preview (wrapped up to configured lines with ellipsis on overflow)
+                    let body_color = mix_color(palette.text, palette.paper, 16);
+                    draw_preview(
+                        dc,
+                        state.fonts.card_body,
+                        &note.preview,
+                        RECT {
+                            left: card.rect.left + pad_x,
+                            top: card.rect.top + s(66),
+                            right: card.rect.right - pad_x,
+                            bottom: card.rect.bottom - s(8),
+                        },
+                        body_color,
+                        dpi,
+                        usize::from(state.preview_lines),
+                    );
+                }
             }
             unsafe {
                 RestoreDC(dc, grid_saved);
@@ -3309,80 +3340,131 @@ fn draw_text(dc: HDC, font: HFONT, text: &str, mut rect: RECT, color: u32, flags
     }
 }
 
-fn draw_two_line_preview(
+#[derive(Debug, PartialEq, Eq)]
+struct PreviewSegment<'a> {
+    text: &'a str,
+    ellipsis: bool,
+}
+
+fn fit_word_prefix(word: &str, avail_w: i32, measure: &mut impl FnMut(&str) -> i32) -> usize {
+    let boundaries: Vec<usize> = word
+        .char_indices()
+        .skip(1)
+        .map(|(i, _)| i)
+        .chain(std::iter::once(word.len()))
+        .collect();
+    if boundaries.is_empty() {
+        return 0;
+    }
+    let idx = boundaries.partition_point(|&end| measure(&word[..end]) <= avail_w);
+    if idx == 0 {
+        boundaries[0]
+    } else {
+        boundaries[idx - 1]
+    }
+}
+
+fn plan_preview_lines<'a>(
+    text: &'a str,
+    avail_w: i32,
+    max_lines: usize,
+    max_visible_lines: usize,
+    mut measure: impl FnMut(&str) -> i32,
+) -> Vec<PreviewSegment<'a>> {
+    let visible_cap = max_lines.min(max_visible_lines);
+    if visible_cap == 0 || avail_w <= 0 {
+        return Vec::new();
+    }
+    let mut rest = text.trim();
+    let mut out = Vec::new();
+    for line_idx in 0..visible_cap {
+        if rest.is_empty() {
+            break;
+        }
+        if line_idx + 1 == visible_cap {
+            out.push(PreviewSegment {
+                text: rest,
+                ellipsis: true,
+            });
+            break;
+        }
+        let mut line_end = 0usize;
+        let mut split_idx = 0usize;
+        let mut offset = 0usize;
+        for word in rest.split_inclusive(char::is_whitespace) {
+            let candidate_end = offset + word.len();
+            let trimmed = rest[..candidate_end].trim_end();
+            if trimmed.is_empty() {
+                split_idx = candidate_end;
+            } else if measure(trimmed) <= avail_w {
+                line_end = trimmed.len();
+                split_idx = candidate_end;
+            } else {
+                break;
+            }
+            offset = candidate_end;
+        }
+        if line_end == 0 {
+            let first_word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let limit = fit_word_prefix(&rest[..first_word_end], avail_w, &mut measure);
+            if limit == 0 {
+                out.push(PreviewSegment {
+                    text: rest,
+                    ellipsis: true,
+                });
+                break;
+            }
+            line_end = limit;
+            split_idx = limit;
+        }
+        out.push(PreviewSegment {
+            text: &rest[..line_end],
+            ellipsis: false,
+        });
+        rest = rest[split_idx..].trim_start();
+    }
+    out
+}
+
+fn draw_preview(
     dc: HDC,
     font: HFONT,
     text: &str,
     rect: RECT,
     color: u32,
     dpi: u32,
+    max_lines: usize,
 ) {
-    if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+    if max_lines == 0 || text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
     let avail_w = rect.right - rect.left;
-    let line_h = scale(19, dpi);
-    let mut line1_end = 0usize;
-    let mut split_idx = 0usize;
-    let mut offset = 0usize;
-
-    for word in text.split_inclusive(' ') {
-        let candidate_end = offset + word.len();
-        let trimmed = text[..candidate_end].trim_end();
-        if measure_text(dc, font, trimmed) <= avail_w {
-            line1_end = trimmed.len();
-            split_idx = candidate_end;
-        } else {
+    let line_h = scale(19, dpi).max(1);
+    let max_visible_lines = ((rect.bottom - rect.top) / line_h).max(1) as usize;
+    let segments = plan_preview_lines(text, avail_w, max_lines, max_visible_lines, |s| {
+        measure_text(dc, font, s)
+    });
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let top = rect.top + idx as i32 * line_h;
+        if top >= rect.bottom {
             break;
         }
-        offset = candidate_end;
-    }
-
-    if line1_end == 0 {
-        // First word itself is wider than a single line.
+        let flags = DT_SINGLELINE
+            | DT_LEFT
+            | DT_NOPREFIX
+            | if seg.ellipsis { DT_END_ELLIPSIS } else { 0 };
         draw_text(
             dc,
             font,
-            text,
+            seg.text,
             RECT {
-                bottom: (rect.top + line_h).min(rect.bottom),
+                top,
+                bottom: (top + line_h).min(rect.bottom),
                 ..rect
             },
             color,
-            DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+            flags,
         );
-        return;
-    }
-
-    draw_text(
-        dc,
-        font,
-        &text[..line1_end],
-        RECT {
-            bottom: (rect.top + line_h).min(rect.bottom),
-            ..rect
-        },
-        color,
-        DT_SINGLELINE | DT_LEFT | DT_NOPREFIX,
-    );
-
-    let rest = text[split_idx..].trim_start();
-    if !rest.is_empty() {
-        let line2_top = rect.top + line_h;
-        if line2_top < rect.bottom {
-            draw_text(
-                dc,
-                font,
-                rest,
-                RECT {
-                    top: line2_top,
-                    bottom: (line2_top + line_h).min(rect.bottom),
-                    ..rect
-                },
-                color,
-                DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-        }
     }
 }
 
@@ -3551,17 +3633,24 @@ fn draw_resize_dots(pixels: &mut [u32], width: i32, height: i32, grip: RECT, dpi
     }
 }
 
-pub fn extract_preview(text: &str) -> String {
+pub fn extract_preview(text: &str, preview_lines: u8) -> String {
+    let max_chars = (usize::from(preview_lines) * 200).max(180);
+    extract_preview_with_limit(text, max_chars)
+}
+
+fn extract_preview_with_limit(text: &str, max_chars: usize) -> String {
     let start = tags::body_start(text);
     let body = text.get(start..).unwrap_or("");
+    let max_raw_bytes = (max_chars * 8).max(1024);
     let limit = body
         .char_indices()
-        .take_while(|&(idx, _)| idx < 1024)
+        .take_while(|&(idx, _)| idx < max_raw_bytes)
         .last()
         .map_or(0, |(idx, ch)| idx + ch.len_utf8());
     let sample = &body[..limit];
 
     let mut out = String::new();
+    let mut char_count = 0usize;
     for line in sample.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -3571,14 +3660,16 @@ pub fn extract_preview(text: &str) -> String {
         let cleaned = if cleaned.is_empty() { trimmed } else { cleaned };
         for word in cleaned.split_whitespace() {
             if !out.is_empty() {
-                if out.chars().count() >= 180 {
+                if char_count >= max_chars {
                     return out;
                 }
                 out.push(' ');
+                char_count += 1;
             }
             out.push_str(word);
+            char_count += word.chars().count();
         }
-        if out.chars().count() >= 180 {
+        if char_count >= max_chars {
             break;
         }
     }
@@ -3649,6 +3740,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 struct SettingsOptions {
     resistant: bool,
     normal_taskbar: bool,
+    preview_lines: u8,
 }
 
 struct Form {
@@ -3665,6 +3757,7 @@ struct FormVisuals {
     fonts: ManagerFonts,
     brushes: Brushes,
     input_rect: RECT,
+    preview_input_rect: RECT,
     footer_top: i32,
 }
 
@@ -4179,9 +4272,16 @@ unsafe extern "system" fn form_edit_proc(
             let parent = unsafe { GetParent(hwnd) };
             if !parent.is_null() {
                 if let Some(vis) = form_visuals(parent) {
-                    let input_rect = vis.borrow().input_rect;
+                    let rect = {
+                        let vis = vis.borrow();
+                        if unsafe { GetDlgCtrlID(hwnd) } == PREVIEW_LINES as i32 {
+                            vis.preview_input_rect
+                        } else {
+                            vis.input_rect
+                        }
+                    };
                     unsafe {
-                        InvalidateRect(parent, &input_rect, 0);
+                        InvalidateRect(parent, &rect, 0);
                     }
                 }
             }
@@ -4193,6 +4293,17 @@ unsafe extern "system" fn form_edit_proc(
                     SendMessageW(hwnd, EM_SETSEL, 0, -1);
                 }
                 return 0;
+            }
+            let parent = unsafe { GetParent(hwnd) };
+            if !parent.is_null() && unsafe { GetDlgCtrlID(hwnd) } == PREVIEW_LINES as i32 {
+                if wp as u16 == VK_UP {
+                    step_preview_lines(parent, 1);
+                    return 0;
+                }
+                if wp as u16 == VK_DOWN {
+                    step_preview_lines(parent, -1);
+                    return 0;
+                }
             }
         }
         WM_CHAR if matches!(wp as u16, 1 | 13 | 27) => {
@@ -4227,7 +4338,7 @@ fn form(
         done: false,
     }));
     let (client_w, client_h) = if options.is_some() {
-        (540, 224)
+        (SETTINGS_DIALOG_W, SETTINGS_DIALOG_H)
     } else {
         (400, 154)
     };
@@ -4266,8 +4377,11 @@ fn form(
                     continue;
                 }
                 if key == 13 {
-                    let is_button = GetDlgCtrlID(message.hwnd) == BROWSE as i32
-                        || GetDlgCtrlID(message.hwnd) == IDCANCEL;
+                    let id = GetDlgCtrlID(message.hwnd);
+                    let is_button = id == BROWSE as i32
+                        || id == PREVIEW_MINUS as i32
+                        || id == PREVIEW_PLUS as i32
+                        || id == IDCANCEL;
                     if !is_button {
                         SendMessageW(hwnd, WM_COMMAND, IDOK as WPARAM, 0);
                         continue;
@@ -4289,11 +4403,12 @@ fn form(
 }
 
 pub fn settings(owner: HWND) {
-    let Some((root, resistant, normal_taskbar)) = with_app(|app| {
+    let Some((root, resistant, normal_taskbar, preview_lines)) = with_app(|app| {
         (
             app.store.root.clone(),
             app.store.resistant,
             app.store.normal_taskbar,
+            app.store.preview_lines,
         )
     }) else {
         return;
@@ -4306,6 +4421,7 @@ pub fn settings(owner: HWND) {
         Some(SettingsOptions {
             resistant,
             normal_taskbar,
+            preview_lines,
         }),
     ) else {
         return;
@@ -4315,9 +4431,14 @@ pub fn settings(owner: HWND) {
             PathBuf::from(value.trim()),
             options.resistant,
             options.normal_taskbar,
+            options.preview_lines,
         )
     }) {
         error(owner, err);
+        return;
+    }
+    if let Some(manager) = with_app(|app| app.manager).filter(|h| !h.is_null()) {
+        refresh(manager, None);
     }
 }
 
@@ -4381,19 +4502,22 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             unsafe {
                 SetPropW(hwnd, FORM_VISUALS_PROP, Box::into_raw(visuals) as HANDLE);
             }
-            if let Some(state) = form_state(hwnd) {
-                let state = state.borrow();
-                child(hwnd, w!("STATIC"), &state.label, 0x80, 0, LABEL);
+            if let Some((initial, label, options)) = form_state(hwnd).map(|s| {
+                let s = s.borrow();
+                (s.initial.clone(), s.label.clone(), s.options)
+            }) {
+                child(hwnd, w!("STATIC"), &label, 0x80, 0, LABEL);
                 let edit = child(
                     hwnd,
                     w!("EDIT"),
-                    &state.initial,
+                    &initial,
                     ES_AUTOHSCROLL as u32 | WS_TABSTOP,
                     0,
                     VALUE,
                 );
                 subclass_form_edit(edit);
-                if let Some(options) = state.options {
+                if let Some(options) = options {
+                    let browse_btn = button(hwnd, "Browse\u{2026}", BROWSE, 0);
                     let check = button(
                         hwnd,
                         "Keep normal windows visible on Show Desktop",
@@ -4406,20 +4530,34 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         TASKBAR_CHECK,
                         BS_AUTOCHECKBOX as u32,
                     );
-                    let browse_btn = button(hwnd, "Browse\u{2026}", BROWSE, 0);
+                    let preview_label = format!(
+                        "Note manager preview lines (0\u{2013}{})",
+                        storage::MAX_PREVIEW_LINES
+                    );
+                    child(hwnd, w!("STATIC"), &preview_label, 0x80, 0, PREVIEW_LABEL);
+                    let minus_btn = button(hwnd, "\u{2212}", PREVIEW_MINUS, 0);
+                    let preview_edit = child(
+                        hwnd,
+                        w!("EDIT"),
+                        &options.preview_lines.to_string(),
+                        ES_CENTER as u32 | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP,
+                        0,
+                        PREVIEW_LINES,
+                    );
+                    subclass_form_edit(preview_edit);
+                    let plus_btn = button(hwnd, "+", PREVIEW_PLUS, 0);
                     subclass_checkbox(check, BG_DIALOG);
                     subclass_checkbox(taskbar, BG_DIALOG);
                     subclass_button(browse_btn, ButtonTone::Secondary, BG_DIALOG);
+                    subclass_button(minus_btn, ButtonTone::Secondary, BG_DIALOG);
+                    subclass_button(plus_btn, ButtonTone::Secondary, BG_DIALOG);
                     unsafe {
                         SendMessageW(taskbar, BM_SETCHECK, usize::from(options.normal_taskbar), 0);
                     }
                     sync_settings_checks(hwnd, options.resistant, options.normal_taskbar);
+                    sync_preview_buttons(hwnd, options.preview_lines);
                 }
-                let ok_label = if state.options.is_some() {
-                    "Save"
-                } else {
-                    "OK"
-                };
+                let ok_label = if options.is_some() { "Save" } else { "OK" };
                 let ok_btn = button(hwnd, ok_label, IDOK as u16, BS_DEFPUSHBUTTON as u32);
                 let cancel_btn = button(hwnd, "Cancel", IDCANCEL as u16, 0);
                 subclass_button(ok_btn, ButtonTone::Primary, BG_FOOTER);
@@ -4439,9 +4577,13 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let height = rect.bottom;
                 let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
                 let edit_focused = unsafe { GetFocus() == item(hwnd, VALUE) };
+                let preview_edit = item(hwnd, PREVIEW_LINES);
+                let preview_focused =
+                    !preview_edit.is_null() && unsafe { GetFocus() == preview_edit };
                 if let Some(vis) = form_visuals(hwnd) {
                     let mut vis = vis.borrow_mut();
                     let input_rect = vis.input_rect;
+                    let preview_input_rect = vis.preview_input_rect;
                     let footer_top = vis.footer_top;
                     if let Some(_dc) = vis.buffer.begin(target, width, height) {
                         let pixels = vis.buffer.pixels();
@@ -4481,22 +4623,27 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             },
                             BG_FOOTER,
                         );
-                        if input_rect.right > input_rect.left && input_rect.bottom > input_rect.top {
-                            let (border_color, border_w) = if edit_focused {
-                                (SEARCH_FOCUS, 1.5)
-                            } else {
-                                (SEARCH_BORDER, 1.0)
-                            };
-                            fill_round_rect_px(
-                                pixels,
-                                width,
-                                height,
-                                None,
-                                input_rect,
-                                scale(5, dpi) as f32,
-                                SEARCH_BG,
-                                Some((border_color, border_w)),
-                            );
+                        for (box_rect, focused) in [
+                            (input_rect, edit_focused),
+                            (preview_input_rect, preview_focused),
+                        ] {
+                            if box_rect.right > box_rect.left && box_rect.bottom > box_rect.top {
+                                let (border_color, border_w) = if focused {
+                                    (SEARCH_FOCUS, 1.5)
+                                } else {
+                                    (SEARCH_BORDER, 1.0)
+                                };
+                                fill_round_rect_px(
+                                    pixels,
+                                    width,
+                                    height,
+                                    None,
+                                    box_rect,
+                                    scale(5, dpi) as f32,
+                                    SEARCH_BG,
+                                    Some((border_color, border_w)),
+                                );
+                            }
                         }
                         vis.buffer.end(target, width, height);
                     }
@@ -4532,6 +4679,22 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if let Some(state) = form_state(hwnd) {
                 match wp as u16 {
                     value if value == IDOK as u16 => {
+                        let preview_edit = item(hwnd, PREVIEW_LINES);
+                        let preview_lines = if !preview_edit.is_null() {
+                            match parse_preview_lines_input(&text(preview_edit)) {
+                                Ok(lines) => lines,
+                                Err(msg) => {
+                                    error(hwnd, msg);
+                                    unsafe {
+                                        SetFocus(preview_edit);
+                                        SendMessageW(preview_edit, EM_SETSEL, 0, -1);
+                                    }
+                                    return 0;
+                                }
+                            }
+                        } else {
+                            storage::DEFAULT_PREVIEW_LINES
+                        };
                         let value = text(item(hwnd, VALUE));
                         let normal_taskbar =
                             unsafe { SendMessageW(item(hwnd, TASKBAR_CHECK), BM_GETCHECK, 0, 0) }
@@ -4544,6 +4707,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             SettingsOptions {
                                 resistant,
                                 normal_taskbar,
+                                preview_lines,
                             },
                         ));
                         state.done = true;
@@ -4570,6 +4734,22 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             }
                         };
                         sync_settings_checks(hwnd, resistant, normal_taskbar);
+                    }
+                    PREVIEW_MINUS if (wp >> 16) as u16 == BN_CLICKED as u16 => {
+                        step_preview_lines(hwnd, -1);
+                    }
+                    PREVIEW_PLUS if (wp >> 16) as u16 == BN_CLICKED as u16 => {
+                        step_preview_lines(hwnd, 1);
+                    }
+                    PREVIEW_LINES if (wp >> 16) as u16 == EN_CHANGE as u16 => {
+                        if let Ok(lines) =
+                            parse_preview_lines_input(&text(item(hwnd, PREVIEW_LINES)))
+                        {
+                            if let Some(options) = &mut state.borrow_mut().options {
+                                options.preview_lines = lines;
+                            }
+                            sync_preview_buttons(hwnd, lines);
+                        }
                     }
                     BROWSE => {
                         if let Some(path) = browse(
@@ -4628,6 +4808,65 @@ fn sync_settings_checks(hwnd: HWND, resistant: bool, normal_taskbar: bool) {
     }
 }
 
+fn parse_preview_lines_input(raw: &str) -> Result<u8, String> {
+    let parsed = raw
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n <= u32::from(storage::MAX_PREVIEW_LINES));
+    parsed.map(|n| n as u8).ok_or_else(|| {
+        format!(
+            "Enter a preview line count from 0 to {}.",
+            storage::MAX_PREVIEW_LINES
+        )
+    })
+}
+
+fn sync_preview_buttons(hwnd: HWND, preview_lines: u8) {
+    let minus = item(hwnd, PREVIEW_MINUS);
+    let plus = item(hwnd, PREVIEW_PLUS);
+    let edit = item(hwnd, PREVIEW_LINES);
+    if minus.is_null() || plus.is_null() {
+        return;
+    }
+    let can_minus = preview_lines > 0;
+    let can_plus = preview_lines < storage::MAX_PREVIEW_LINES;
+    unsafe {
+        let focused = GetFocus();
+        if ((!can_minus && focused == minus) || (!can_plus && focused == plus))
+            && !edit.is_null()
+        {
+            SetFocus(edit);
+        }
+        EnableWindow(minus, i32::from(can_minus));
+        EnableWindow(plus, i32::from(can_plus));
+    }
+}
+
+fn step_preview_lines(hwnd: HWND, delta: i32) {
+    let edit = item(hwnd, PREVIEW_LINES);
+    if edit.is_null() {
+        return;
+    }
+    let fallback = form_state(hwnd)
+        .and_then(|s| s.borrow().options.map(|o| i32::from(o.preview_lines)))
+        .unwrap_or(i32::from(storage::DEFAULT_PREVIEW_LINES));
+    let current = text(edit).trim().parse::<i32>().unwrap_or(fallback);
+    let next = (current + delta).clamp(0, i32::from(storage::MAX_PREVIEW_LINES)) as u8;
+    if let Some(state) = form_state(hwnd) {
+        if let Some(options) = &mut state.borrow_mut().options {
+            options.preview_lines = next;
+        }
+    }
+    let label = next.to_string();
+    set_text(edit, &label);
+    let len = label.len() as isize;
+    unsafe {
+        SendMessageW(edit, EM_SETSEL, len as WPARAM, len as LPARAM);
+    }
+    sync_preview_buttons(hwnd, next);
+}
+
 fn form_state(hwnd: HWND) -> Option<&'static RefCell<Form>> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Form>;
     unsafe { ptr.as_ref() }
@@ -4658,9 +4897,27 @@ fn form_layout(hwnd: HWND) {
         bottom: input_top + input_h,
     };
 
+    let stepper_btn_w = s(30);
+    let stepper_edit_w = s(52);
+    let stepper_gap = s(6);
+    let stepper_total_w = stepper_btn_w * 2 + stepper_edit_w + stepper_gap * 2;
+    let row_y = input_rect.bottom + s(86);
+    let stepper_left = rect.right - pad_x - stepper_total_w;
+    let preview_input_rect = if settings {
+        RECT {
+            left: stepper_left + stepper_btn_w + stepper_gap,
+            top: row_y,
+            right: stepper_left + stepper_btn_w + stepper_gap + stepper_edit_w,
+            bottom: row_y + input_h,
+        }
+    } else {
+        RECT::default()
+    };
+
     if let Some(vis) = form_visuals(hwnd) {
         let mut vis = vis.borrow_mut();
         vis.input_rect = input_rect;
+        vis.preview_input_rect = preview_input_rect;
         vis.footer_top = footer_top;
     }
 
@@ -4697,6 +4954,38 @@ fn form_layout(hwnd: HWND) {
             input_rect.bottom + s(46),
             rect.right - pad_x * 2,
             s(26),
+        );
+        move_control(
+            hwnd,
+            PREVIEW_LABEL,
+            pad_x,
+            row_y + s(6),
+            (stepper_left - pad_x - s(12)).max(0),
+            s(20),
+        );
+        move_control(
+            hwnd,
+            PREVIEW_MINUS,
+            stepper_left,
+            row_y,
+            stepper_btn_w,
+            input_h,
+        );
+        move_control(
+            hwnd,
+            PREVIEW_LINES,
+            preview_input_rect.left + s(6),
+            preview_input_rect.top + s(7),
+            stepper_edit_w - s(12),
+            s(18),
+        );
+        move_control(
+            hwnd,
+            PREVIEW_PLUS,
+            preview_input_rect.right + stepper_gap,
+            row_y,
+            stepper_btn_w,
+            input_h,
         );
     }
     let btn_y = footer_top + (footer_h - btn_h) / 2;
@@ -5275,7 +5564,7 @@ mod tests {
     fn extract_preview_skips_frontmatter_and_headings() {
         let text = "---\nx: 1\ny: 2\ntags: #work #important\n---\n\n# Quick Heading\n\nFirst line of body\nsecond line here";
         assert_eq!(
-            extract_preview(text),
+            extract_preview(text, storage::DEFAULT_PREVIEW_LINES),
             "Quick Heading First line of body second line here"
         );
     }
@@ -5450,6 +5739,7 @@ mod tests {
             options: Some(SettingsOptions {
                 resistant: false,
                 normal_taskbar: false,
+                preview_lines: storage::DEFAULT_PREVIEW_LINES,
             }),
             result: None,
             done: false,
@@ -5462,8 +5752,8 @@ mod tests {
                 WS_POPUP | WS_CAPTION | WS_SYSMENU,
                 0,
                 0,
-                520,
-                212,
+                SETTINGS_DIALOG_W,
+                SETTINGS_DIALOG_H,
                 null_mut(),
                 null_mut(),
                 hinstance,
@@ -5514,6 +5804,7 @@ mod tests {
             options: Some(SettingsOptions {
                 resistant: true,
                 normal_taskbar: true,
+                preview_lines: storage::DEFAULT_PREVIEW_LINES,
             }),
             result: None,
             done: false,
@@ -5522,8 +5813,8 @@ mod tests {
             FORM,
             "tackmd settings",
             null_mut(),
-            540,
-            224,
+            SETTINGS_DIALOG_W,
+            SETTINGS_DIALOG_H,
             (&mut *form_state_box as *mut RefCell<Form>).cast(),
         );
         assert!(!form_hwnd.is_null());
@@ -5531,7 +5822,8 @@ mod tests {
         {
             let vis = vis.borrow();
             assert!(vis.input_rect.right > vis.input_rect.left);
-            assert!(vis.footer_top > vis.input_rect.bottom);
+            assert!(vis.preview_input_rect.right > vis.preview_input_rect.left);
+            assert!(vis.footer_top > vis.preview_input_rect.bottom);
         }
         unsafe {
             InvalidateRect(form_hwnd, null(), 0);
@@ -5674,6 +5966,235 @@ mod tests {
             assert_eq!(ex & WS_EX_TOOLWINDOW, 0);
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
             assert_ne!(style & WS_MINIMIZEBOX, 0);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class, hinstance);
+        }
+    }
+
+    #[test]
+    fn card_height_scales_with_preview_lines_and_dpi() {
+        assert_eq!(card_height(0, 96), 72);
+        assert_eq!(card_height(1, 96), 99);
+        assert_eq!(card_height(2, 96), 118);
+        assert_eq!(card_height(4, 96), 156);
+
+        for dpi in [96, 120, 144, 168, 192] {
+            for lines in [1, 2, 5, 10, 20, storage::MAX_PREVIEW_LINES] {
+                let h = card_height(lines, dpi);
+                let avail = h - scale(66, dpi) - scale(8, dpi);
+                assert!(
+                    avail >= i32::from(lines) * scale(19, dpi),
+                    "preview rect clipped at dpi={dpi}, lines={lines}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan_preview_lines_wraps_words_and_long_tokens_up_to_limit() {
+        let fixed_width = |s: &str| s.chars().count() as i32 * 10;
+
+        assert!(plan_preview_lines("alpha beta", 100, 0, 5, fixed_width).is_empty());
+
+        assert_eq!(
+            plan_preview_lines("alpha beta gamma", 100, 1, 1, fixed_width),
+            vec![PreviewSegment {
+                text: "alpha beta gamma",
+                ellipsis: true,
+            }]
+        );
+
+        assert_eq!(
+            plan_preview_lines("alpha beta gamma delta epsilon", 100, 3, 3, fixed_width),
+            vec![
+                PreviewSegment {
+                    text: "alpha beta",
+                    ellipsis: false,
+                },
+                PreviewSegment {
+                    text: "gamma",
+                    ellipsis: false,
+                },
+                PreviewSegment {
+                    text: "delta epsilon",
+                    ellipsis: true,
+                },
+            ]
+        );
+
+        // Text shorter than configured max_lines uses only the lines it needs.
+        assert_eq!(
+            plan_preview_lines("alpha beta gamma", 120, 4, 4, fixed_width),
+            vec![
+                PreviewSegment {
+                    text: "alpha beta",
+                    ellipsis: false,
+                },
+                PreviewSegment {
+                    text: "gamma",
+                    ellipsis: false,
+                },
+            ]
+        );
+
+        // Single unbroken multi-byte token wraps cleanly across character boundaries.
+        assert_eq!(
+            plan_preview_lines("áéíóúñçxyz rest", 40, 3, 3, fixed_width),
+            vec![
+                PreviewSegment {
+                    text: "áéíó",
+                    ellipsis: false,
+                },
+                PreviewSegment {
+                    text: "úñçx",
+                    ellipsis: false,
+                },
+                PreviewSegment {
+                    text: "yz rest",
+                    ellipsis: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_preview_for_lines_scales_capacity_with_line_count() {
+        let long_body = (0..300)
+            .map(|i| format!("word{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let small = extract_preview(&long_body, 1);
+        let large = extract_preview(&long_body, 10);
+        assert!(small.chars().count() <= 210);
+        assert!(large.chars().count() >= 2000);
+        assert!(large.chars().count() > small.chars().count());
+    }
+
+    #[test]
+    fn parse_preview_lines_input_validates_bounds() {
+        assert_eq!(parse_preview_lines_input("0"), Ok(0));
+        assert_eq!(parse_preview_lines_input(" 2 "), Ok(2));
+        assert_eq!(
+            parse_preview_lines_input(&storage::MAX_PREVIEW_LINES.to_string()),
+            Ok(storage::MAX_PREVIEW_LINES)
+        );
+        assert!(parse_preview_lines_input("").is_err());
+        assert!(parse_preview_lines_input("-1").is_err());
+        assert!(parse_preview_lines_input("abc").is_err());
+        assert!(parse_preview_lines_input(&(storage::MAX_PREVIEW_LINES + 1).to_string()).is_err());
+    }
+
+    #[test]
+    fn manager_layout_and_render_with_custom_preview_lines() {
+        let mut state = Manager::default();
+        state.notes = vec![NoteEntry {
+            path: PathBuf::from("Long note.md"),
+            title: "Long note".to_owned(),
+            tags: vec!["work".to_owned()],
+            color: DEFAULT_CUSTOM_COLOR,
+            open: false,
+            preview: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen.".to_owned(),
+            modified: None,
+            timestamp: "Just now".to_owned(),
+        }];
+        state.visible = vec![0];
+
+        let screen = unsafe { GetDC(null_mut()) };
+        for lines in [0, 1, 4] {
+            state.preview_lines = lines;
+            recompute_layout_for(&mut state, 860, 600, 96);
+            assert_eq!(state.layout.cards.len(), 1);
+            let card = &state.layout.cards[0];
+            assert_eq!(card.rect.bottom - card.rect.top, card_height(lines, 96));
+            render_manager(&mut state, screen, 860, 600, 96, false, false);
+            assert_eq!(state.buffer.pixels().len(), 860 * 600);
+        }
+        unsafe {
+            ReleaseDC(null_mut(), screen);
+        }
+    }
+
+    #[test]
+    fn settings_dialog_preview_lines_stepper_and_save() {
+        let class = w!("tackmd.PreviewSettingsTest");
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let spec = WNDCLASSW {
+            lpfnWndProc: Some(form_proc),
+            hInstance: hinstance,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&spec);
+        }
+        let mut state = Box::new(RefCell::new(Form {
+            initial: "C:\\Notes".to_owned(),
+            label: "Note storage location".to_owned(),
+            options: Some(SettingsOptions {
+                resistant: false,
+                normal_taskbar: true,
+                preview_lines: 1,
+            }),
+            result: None,
+            done: false,
+        }));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                class,
+                w!("Settings"),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                SETTINGS_DIALOG_W,
+                SETTINGS_DIALOG_H,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                (&mut *state as *mut RefCell<Form>).cast(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        unsafe {
+            let edit = item(hwnd, PREVIEW_LINES);
+            let minus = item(hwnd, PREVIEW_MINUS);
+            let plus = item(hwnd, PREVIEW_PLUS);
+            assert_eq!(text(edit), "1");
+            assert_eq!(IsWindowEnabled(minus), 1);
+            assert_eq!(IsWindowEnabled(plus), 1);
+
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                usize::from(PREVIEW_MINUS) | (usize::from(BN_CLICKED as u16) << 16),
+                minus as LPARAM,
+            );
+            assert_eq!(text(edit), "0");
+            assert_eq!(IsWindowEnabled(minus), 0);
+            assert_eq!(IsWindowEnabled(plus), 1);
+
+            for _ in 0..3 {
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    usize::from(PREVIEW_PLUS) | (usize::from(BN_CLICKED as u16) << 16),
+                    plus as LPARAM,
+                );
+            }
+            assert_eq!(text(edit), "3");
+            assert_eq!(IsWindowEnabled(minus), 1);
+
+            set_text(edit, &storage::MAX_PREVIEW_LINES.to_string());
+            assert_eq!(IsWindowEnabled(plus), 0);
+
+            SendMessageW(hwnd, WM_COMMAND, IDOK as WPARAM, 0);
+            let borrowed = state.borrow();
+            assert!(borrowed.done);
+            let (path, opts) = borrowed.result.as_ref().expect("settings should save");
+            assert_eq!(path, "C:\\Notes");
+            assert_eq!(opts.preview_lines, storage::MAX_PREVIEW_LINES);
+            drop(borrowed);
+
             DestroyWindow(hwnd);
             UnregisterClassW(class, hinstance);
         }

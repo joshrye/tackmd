@@ -969,15 +969,18 @@ impl App {
         root: PathBuf,
         resistant: bool,
         normal_taskbar: bool,
+        preview_lines: u8,
     ) -> io::Result<()> {
         let resistant = resistant || !normal_taskbar;
+        let preview_changed = preview_lines != self.store.preview_lines;
         if root != self.store.root {
             // Flush the old root before associating any windows with the new one.
             for &hwnd in self.notes.values() {
                 with_note(hwnd, |note| note.save(hwnd)).unwrap()?;
             }
             self.save_state()?;
-            self.store.configure(root, resistant, normal_taskbar)?;
+            self.store
+                .configure(root, resistant, normal_taskbar, preview_lines)?;
             for hwnd in std::mem::take(&mut self.notes).into_values() {
                 destroy_note(hwnd);
             }
@@ -991,13 +994,17 @@ impl App {
             self.restore_notes();
             manager::refresh_soon(self.manager);
         } else {
-            self.store.configure(root, resistant, normal_taskbar)?;
+            self.store
+                .configure(root, resistant, normal_taskbar, preview_lines)?;
             for &hwnd in self.notes.values() {
                 with_note(hwnd, |note| {
                     note.resistant = resistant;
                     note.normal_taskbar = normal_taskbar;
                     apply_mode(hwnd, note);
                 });
+            }
+            if preview_changed {
+                manager::refresh_soon(self.manager);
             }
         }
         Ok(())
@@ -2924,6 +2931,36 @@ mod tests {
         assert_eq!(mtime(&note3), t_3_edited);
         assert_eq!(mtime(&test_note), t_test);
         assert_eq!(mtime(&note13), t_13);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_updates_and_persists_preview_lines() {
+        let dir = std::env::temp_dir().join(format!("tackmd-app-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = Store::temporary(dir.clone());
+        let mut app = App {
+            controller: null_mut(),
+            store,
+            manager: null_mut(),
+            notes: BTreeMap::new(),
+            watcher: None,
+            taskbar_created: 0,
+            state_dirty: false,
+            benchmark: None,
+            exit_pending: false,
+            foreground_hook: null_mut(),
+            desktop_focused: false,
+        };
+        assert_eq!(app.store.preview_lines, storage::DEFAULT_PREVIEW_LINES);
+
+        app.configure(dir.clone(), false, true, 6).unwrap();
+        assert_eq!(app.store.preview_lines, 6);
+        let saved = fs::read_to_string(dir.join("config.ini")).unwrap();
+        assert!(saved.contains("preview_lines=6\n"), "saved config: {saved}");
 
         let _ = fs::remove_dir_all(&dir);
     }
