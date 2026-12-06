@@ -491,6 +491,13 @@ struct CardLayout {
     pin_rect: RECT,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardPlacement {
+    col: usize,
+    top: i32,
+    bottom: i32,
+}
+
 #[derive(Default)]
 struct Layout {
     toolbar_rect: RECT,
@@ -508,6 +515,7 @@ struct Layout {
     sort_btn: RECT,
     grid_rect: RECT,
     cards: Vec<CardLayout>,
+    card_placements: Vec<CardPlacement>,
     grid_cols: usize,
     grid_content_h: i32,
     grid_scroll_track: RECT,
@@ -1476,18 +1484,18 @@ fn recompute_layout_for(state: &mut Manager, w: i32, h: i32, dpi: u32) -> RECT {
         let avail_w = (l.grid_rect.right - l.grid_rect.left - pad_x * 2 - scroll_gutter).max(s(180));
         let cols = (((avail_w + gap) / (s(220) + gap)).clamp(1, 5)) as usize;
         let card_w = (avail_w - (cols as i32 - 1) * gap) / cols as i32;
-        let card_h = card_height(state.preview_lines, dpi);
+        let preview_avail_w = (card_w - s(14) * 2).max(1);
 
-        let rows = if state.visible.is_empty() {
-            0
-        } else {
-            state.visible.len().div_ceil(cols)
-        };
-        let total_grid_h = if rows == 0 {
-            0
-        } else {
-            pad_top + rows as i32 * card_h + (rows as i32 - 1) * gap + pad_bottom
-        };
+        let heights = compute_card_heights(
+            &state.notes,
+            &state.visible,
+            state.fonts.card_body,
+            preview_avail_w,
+            state.preview_lines,
+            dpi,
+        );
+        let (placements, total_grid_h) = place_masonry_cards(&heights, cols, pad_top, gap, pad_bottom);
+
         let grid_view_h = (l.grid_rect.bottom - l.grid_rect.top).max(0);
         state.grid_scroll = state
             .grid_scroll
@@ -1495,17 +1503,16 @@ fn recompute_layout_for(state: &mut Manager, w: i32, h: i32, dpi: u32) -> RECT {
 
         l.grid_cols = cols;
         l.grid_content_h = total_grid_h;
+        l.card_placements = placements;
         l.cards.clear();
-        for (vis_idx, _) in state.visible.iter().enumerate() {
-            let col = vis_idx % cols;
-            let row = vis_idx / cols;
-            let x = l.grid_rect.left + pad_x + col as i32 * (card_w + gap);
-            let y = l.grid_rect.top + pad_top + row as i32 * (card_h + gap) - state.grid_scroll;
+        for (vis_idx, placement) in l.card_placements.iter().enumerate() {
+            let x = l.grid_rect.left + pad_x + placement.col as i32 * (card_w + gap);
+            let y = l.grid_rect.top + placement.top - state.grid_scroll;
             let card_rect = RECT {
                 left: x,
                 top: y,
                 right: x + card_w,
-                bottom: y + card_h,
+                bottom: y + (placement.bottom - placement.top),
             };
             if card_rect.bottom > l.grid_rect.top && card_rect.top < l.grid_rect.bottom {
                 let pin_rect = RECT {
@@ -2049,16 +2056,11 @@ fn on_key_down(hwnd: HWND, vk: u16) -> bool {
             if count == 0 {
                 return false;
             }
-            let cols = state.layout.grid_cols.max(1);
             let cur = state.focus_idx.unwrap_or(0).min(count - 1);
-            let next = match vk {
-                VK_LEFT => cur.saturating_sub(1),
-                VK_RIGHT => (cur + 1).min(count - 1),
-                VK_UP => cur.saturating_sub(cols),
-                VK_DOWN => (cur + cols).min(count - 1),
-                VK_HOME => 0,
-                VK_END => count - 1,
-                _ => cur,
+            let next = if state.layout.card_placements.len() == count {
+                navigate_masonry(&state.layout.card_placements, state.layout.grid_cols, cur, vk)
+            } else {
+                cur
             };
             state.focus_idx = Some(next);
             state.anchor = Some(next);
@@ -2083,19 +2085,16 @@ fn on_key_down(hwnd: HWND, vk: u16) -> bool {
 
 fn ensure_focus_visible(hwnd: HWND) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    let s = |v| scale(v, dpi);
+    let pad_bottom = scale(16, dpi);
     with_manager(hwnd, |state| {
         let Some(vis_idx) = state.focus_idx else {
             return;
         };
-        let cols = state.layout.grid_cols.max(1);
-        let row = vis_idx / cols;
-        let card_h = card_height(state.preview_lines, dpi);
-        let gap = s(12);
-        let pad_top = s(4);
-        let pad_bottom = s(16);
-        let top = pad_top + row as i32 * (card_h + gap);
-        let bottom = top + card_h + pad_bottom;
+        let Some(card) = state.layout.card_placements.get(vis_idx) else {
+            return;
+        };
+        let top = card.top;
+        let bottom = card.bottom + pad_bottom;
         let view_h = (state.layout.grid_rect.bottom - state.layout.grid_rect.top).max(0);
         if top < state.grid_scroll {
             state.grid_scroll = top.max(0);
@@ -3236,8 +3235,8 @@ fn render_manager(
                     DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
                 );
 
-                if state.preview_lines > 0 {
-                    // Card Body Preview (wrapped up to configured lines with ellipsis on overflow)
+                if state.preview_lines > 0 && !note.preview.is_empty() {
+                    // Card Body Preview (wrapped up to max allowed lines with ellipsis on overflow)
                     let body_color = mix_color(palette.text, palette.paper, 16);
                     draw_preview(
                         dc,
@@ -3307,18 +3306,201 @@ fn is_dark(color: u32) -> bool {
     (299 * r + 587 * g + 114 * b) / 1000 < 128
 }
 
+fn measure_selected_text(dc: HDC, wide_buf: &mut Vec<u16>, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    wide_buf.clear();
+    wide_buf.extend(text.encode_utf16());
+    let mut size = SIZE::default();
+    unsafe {
+        GetTextExtentPoint32W(dc, wide_buf.as_ptr(), wide_buf.len() as i32, &mut size);
+    }
+    size.cx
+}
+
 fn measure_text(dc: HDC, font: HFONT, text: &str) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let wide_text: Vec<u16> = text.encode_utf16().collect();
-    let mut size = SIZE::default();
+    let mut wide_buf = Vec::new();
     unsafe {
         let prev = SelectObject(dc, font);
-        GetTextExtentPoint32W(dc, wide_text.as_ptr(), wide_text.len() as i32, &mut size);
+        let width = measure_selected_text(dc, &mut wide_buf, text);
         SelectObject(dc, prev);
+        width
     }
-    size.cx
+}
+
+struct ScreenDc(HDC);
+
+impl ScreenDc {
+    fn get() -> Self {
+        Self(unsafe { GetDC(null_mut()) })
+    }
+}
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                ReleaseDC(null_mut(), self.0);
+            }
+        }
+    }
+}
+
+fn compute_card_heights(
+    notes: &[NoteEntry],
+    visible: &[usize],
+    font: HFONT,
+    preview_avail_w: i32,
+    max_lines: u8,
+    dpi: u32,
+) -> Vec<i32> {
+    if max_lines == 0 {
+        return vec![card_height(0, dpi); visible.len()];
+    }
+    let needs_measure = max_lines > 1
+        && visible
+            .iter()
+            .any(|&idx| !notes[idx].preview.trim().is_empty());
+    let screen = needs_measure.then(ScreenDc::get);
+    let dc = screen.as_ref().map_or(null_mut(), |s| s.0);
+    let prev_font = if !dc.is_null() && !font.is_null() {
+        unsafe { SelectObject(dc, font) }
+    } else {
+        null_mut()
+    };
+    let mut wide_buf = Vec::new();
+    let heights = visible
+        .iter()
+        .map(|&idx| {
+            let preview = notes[idx].preview.trim();
+            let lines = if preview.is_empty() {
+                0
+            } else if max_lines == 1 || dc.is_null() {
+                1
+            } else {
+                count_preview_lines(preview, preview_avail_w, max_lines, &mut |s| {
+                    measure_selected_text(dc, &mut wide_buf, s)
+                })
+            };
+            card_height(lines, dpi)
+        })
+        .collect();
+    if !dc.is_null() && !prev_font.is_null() {
+        unsafe {
+            SelectObject(dc, prev_font);
+        }
+    }
+    heights
+}
+
+fn count_preview_lines(
+    text: &str,
+    avail_w: i32,
+    max_lines: u8,
+    measure: &mut impl FnMut(&str) -> i32,
+) -> u8 {
+    let trimmed = text.trim();
+    if max_lines == 0 || trimmed.is_empty() || avail_w <= 0 {
+        return 0;
+    }
+    if max_lines == 1 {
+        return 1;
+    }
+    let cap = usize::from(max_lines);
+    plan_preview_lines(trimmed, avail_w, cap, cap, |s| measure(s)).len() as u8
+}
+
+fn place_masonry_cards(
+    heights: &[i32],
+    cols: usize,
+    pad_top: i32,
+    gap: i32,
+    pad_bottom: i32,
+) -> (Vec<CardPlacement>, i32) {
+    let cols = cols.max(1);
+    let mut col_y = vec![pad_top; cols];
+    let mut placements = Vec::with_capacity(heights.len());
+    for &card_h in heights {
+        let (col, &top) = col_y
+            .iter()
+            .enumerate()
+            .min_by_key(|&(c, &y)| (y, c))
+            .unwrap();
+        let bottom = top + card_h;
+        col_y[col] = bottom + gap;
+        placements.push(CardPlacement { col, top, bottom });
+    }
+    let total_h = if heights.is_empty() {
+        0
+    } else {
+        let max_col_y = col_y.into_iter().max().unwrap_or(pad_top);
+        (max_col_y - gap).max(0) + pad_bottom
+    };
+    (placements, total_h)
+}
+
+fn navigate_masonry(
+    placements: &[CardPlacement],
+    cols: usize,
+    cur: usize,
+    vk: u16,
+) -> usize {
+    if placements.is_empty() {
+        return 0;
+    }
+    let count = placements.len();
+    let cur = cur.min(count - 1);
+    let cols = cols.max(1);
+    let cur_p = placements[cur];
+    let cur_mid = (cur_p.top + cur_p.bottom) / 2;
+
+    let nearest_in_col = |target_col: usize| -> Option<usize> {
+        placements
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.col == target_col)
+            .min_by_key(|&(idx, p)| {
+                let mid = (p.top + p.bottom) / 2;
+                ((mid - cur_mid).abs(), (p.top - cur_p.top).abs(), idx)
+            })
+            .map(|(idx, _)| idx)
+    };
+
+    match vk {
+        VK_HOME => 0,
+        VK_END => count - 1,
+        VK_UP => placements
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.col == cur_p.col && p.top < cur_p.top)
+            .max_by_key(|&(idx, p)| (p.top, idx))
+            .map_or(cur, |(idx, _)| idx),
+        VK_DOWN => placements
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.col == cur_p.col && p.top > cur_p.top)
+            .min_by_key(|&(idx, p)| (p.top, idx))
+            .map_or(cur, |(idx, _)| idx),
+        VK_LEFT => {
+            if cur_p.col > 0 {
+                nearest_in_col(cur_p.col - 1).unwrap_or_else(|| cur.saturating_sub(1))
+            } else {
+                cur.saturating_sub(1)
+            }
+        }
+        VK_RIGHT => {
+            if cur_p.col + 1 < cols {
+                nearest_in_col(cur_p.col + 1).unwrap_or_else(|| (cur + 1).min(count - 1))
+            } else {
+                (cur + 1).min(count - 1)
+            }
+        }
+        _ => cur,
+    }
 }
 
 fn draw_text(dc: HDC, font: HFONT, text: &str, mut rect: RECT, color: u32, flags: u32) {
@@ -3440,8 +3622,7 @@ fn draw_preview(
     }
     let avail_w = rect.right - rect.left;
     let line_h = scale(19, dpi).max(1);
-    let max_visible_lines = ((rect.bottom - rect.top) / line_h).max(1) as usize;
-    let segments = plan_preview_lines(text, avail_w, max_lines, max_visible_lines, |s| {
+    let segments = plan_preview_lines(text, avail_w, max_lines, max_lines, |s| {
         measure_text(dc, font, s)
     });
     for (idx, seg) in segments.into_iter().enumerate() {
@@ -3449,10 +3630,15 @@ fn draw_preview(
         if top >= rect.bottom {
             break;
         }
+        let clipped_here = top + line_h >= rect.bottom;
         let flags = DT_SINGLELINE
             | DT_LEFT
             | DT_NOPREFIX
-            | if seg.ellipsis { DT_END_ELLIPSIS } else { 0 };
+            | if seg.ellipsis || clipped_here {
+                DT_END_ELLIPSIS
+            } else {
+                0
+            };
         draw_text(
             dc,
             font,
@@ -3465,6 +3651,9 @@ fn draw_preview(
             color,
             flags,
         );
+        if clipped_here {
+            break;
+        }
     }
 }
 
@@ -4531,7 +4720,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         BS_AUTOCHECKBOX as u32,
                     );
                     let preview_label = format!(
-                        "Note manager preview lines (0\u{2013}{})",
+                        "Max preview lines allowed in manager (0\u{2013}{})",
                         storage::MAX_PREVIEW_LINES
                     );
                     child(hwnd, w!("STATIC"), &preview_label, 0x80, 0, PREVIEW_LABEL);
@@ -6087,31 +6276,117 @@ mod tests {
     #[test]
     fn manager_layout_and_render_with_custom_preview_lines() {
         let mut state = Manager::default();
-        state.notes = vec![NoteEntry {
-            path: PathBuf::from("Long note.md"),
-            title: "Long note".to_owned(),
-            tags: vec!["work".to_owned()],
-            color: DEFAULT_CUSTOM_COLOR,
-            open: false,
-            preview: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen.".to_owned(),
-            modified: None,
-            timestamp: "Just now".to_owned(),
-        }];
-        state.visible = vec![0];
+        state.notes = vec![
+            NoteEntry {
+                path: PathBuf::from("Long note.md"),
+                title: "Long note".to_owned(),
+                tags: vec!["work".to_owned()],
+                color: DEFAULT_CUSTOM_COLOR,
+                open: false,
+                preview: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two.".to_owned(),
+                modified: None,
+                timestamp: "Just now".to_owned(),
+            },
+            NoteEntry {
+                path: PathBuf::from("Short note.md"),
+                title: "Short note".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: false,
+                preview: "Short line".to_owned(),
+                modified: None,
+                timestamp: "1m ago".to_owned(),
+            },
+            NoteEntry {
+                path: PathBuf::from("Empty note.md"),
+                title: "Empty note".to_owned(),
+                tags: Vec::new(),
+                color: DEFAULT_CUSTOM_COLOR,
+                open: false,
+                preview: String::new(),
+                modified: None,
+                timestamp: "2m ago".to_owned(),
+            },
+        ];
+        state.visible = vec![0, 1, 2];
 
         let screen = unsafe { GetDC(null_mut()) };
         for lines in [0, 1, 4] {
             state.preview_lines = lines;
             recompute_layout_for(&mut state, 860, 600, 96);
-            assert_eq!(state.layout.cards.len(), 1);
-            let card = &state.layout.cards[0];
-            assert_eq!(card.rect.bottom - card.rect.top, card_height(lines, 96));
+            assert_eq!(state.layout.cards.len(), 3);
+            let long_h = state.layout.cards[0].rect.bottom - state.layout.cards[0].rect.top;
+            let short_h = state.layout.cards[1].rect.bottom - state.layout.cards[1].rect.top;
+            let empty_h = state.layout.cards[2].rect.bottom - state.layout.cards[2].rect.top;
+            assert_eq!(long_h, card_height(lines, 96));
+            if lines > 1 {
+                assert_eq!(short_h, card_height(1, 96));
+                assert_eq!(empty_h, card_height(0, 96));
+                assert!(long_h > short_h);
+                assert!(short_h > empty_h);
+                // Third card packs into the shorter column (column 1 below Short note).
+                assert_eq!(state.layout.card_placements[2].col, 1);
+                assert!(
+                    state.layout.card_placements[2].top > state.layout.card_placements[1].bottom
+                );
+            } else {
+                // When card 0 and card 1 are equal height, card 2 starts the next row in col 0.
+                assert_eq!(state.layout.card_placements[2].col, 0);
+            }
             render_manager(&mut state, screen, 860, 600, 96, false, false);
             assert_eq!(state.buffer.pixels().len(), 860 * 600);
         }
         unsafe {
             ReleaseDC(null_mut(), screen);
         }
+    }
+
+    #[test]
+    fn masonry_layout_and_navigation_follow_columns() {
+        // Col 0: card 0 (4..224), card 4 (236..335)
+        // Col 1: card 1 (4..103), card 2 (115..214), card 3 (226..325)
+        let (placements, total_h) = place_masonry_cards(&[220, 99, 99, 99, 99], 2, 4, 12, 16);
+        assert_eq!(
+            placements,
+            vec![
+                CardPlacement {
+                    col: 0,
+                    top: 4,
+                    bottom: 224,
+                },
+                CardPlacement {
+                    col: 1,
+                    top: 4,
+                    bottom: 103,
+                },
+                CardPlacement {
+                    col: 1,
+                    top: 115,
+                    bottom: 214,
+                },
+                CardPlacement {
+                    col: 1,
+                    top: 226,
+                    bottom: 325,
+                },
+                CardPlacement {
+                    col: 0,
+                    top: 236,
+                    bottom: 335,
+                },
+            ]
+        );
+        assert_eq!(total_h, 335 + 16);
+
+        assert_eq!(navigate_masonry(&placements, 2, 1, VK_DOWN), 2);
+        assert_eq!(navigate_masonry(&placements, 2, 2, VK_DOWN), 3);
+        assert_eq!(navigate_masonry(&placements, 2, 2, VK_UP), 1);
+        assert_eq!(navigate_masonry(&placements, 2, 2, VK_LEFT), 0);
+        assert_eq!(navigate_masonry(&placements, 2, 0, VK_DOWN), 4);
+        assert_eq!(navigate_masonry(&placements, 2, 4, VK_UP), 0);
+        assert_eq!(navigate_masonry(&placements, 2, 0, VK_RIGHT), 2);
+        assert_eq!(navigate_masonry(&placements, 2, 4, VK_HOME), 0);
+        assert_eq!(navigate_masonry(&placements, 2, 0, VK_END), 4);
     }
 
     #[test]
