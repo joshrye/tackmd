@@ -706,7 +706,7 @@ impl App {
                 extended_style(state.mode, self.store.normal_taskbar),
                 NOTE_CLASS,
                 caption.as_ptr(),
-                WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
+                WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX,
                 state.x,
                 state.y,
                 state.w,
