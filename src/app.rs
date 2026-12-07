@@ -33,6 +33,7 @@ use windows_sys::{
 };
 
 const NOTE_CLASS: *const u16 = w!("tackmd.Note");
+const NOTE_STYLE: u32 = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
 const CONTROL_CLASS: *const u16 = w!("tackmd.Controller");
 const TRAY: u32 = WM_APP + 1;
 const CLOSE_NOTE: u32 = WM_APP + 2;
@@ -706,7 +707,7 @@ impl App {
                 extended_style(state.mode, self.store.normal_taskbar),
                 NOTE_CLASS,
                 caption.as_ptr(),
-                WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX,
+                NOTE_STYLE,
                 state.x,
                 state.y,
                 state.w,
@@ -2066,8 +2067,9 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 0;
         }
         WM_SETCURSOR => {
-            if lp as u16 as u32 == HTCLIENT
-                && let Some(icon) = with_note(hwnd, |note| {
+            let hit = lp as u16 as u32;
+            let icon = if hit == HTCLIENT {
+                with_note(hwnd, |note| {
                     let mut cursor = POINT::default();
                     unsafe {
                         GetCursorPos(&mut cursor);
@@ -2081,11 +2083,25 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         IDC_IBEAM
                     }
                 })
-            {
+            } else {
+                resize_edge(hit).map(|(_, icon)| icon)
+            };
+            if let Some(icon) = icon {
                 unsafe {
                     SetCursor(LoadCursorW(null_mut(), icon));
                 }
                 return 1;
+            }
+        }
+        WM_NCLBUTTONDOWN => {
+            if let Some((edge, icon)) = resize_edge(wp as u32) {
+                if unsafe { IsZoomed(hwnd) == 0 } {
+                    unsafe {
+                        SetCursor(LoadCursorW(null_mut(), icon));
+                        DefWindowProcW(hwnd, WM_SYSCOMMAND, SC_SIZE as usize + edge, lp);
+                    }
+                }
+                return 0;
             }
         }
         WM_DROPFILES => {
@@ -2205,6 +2221,20 @@ fn save_note(hwnd: HWND) {
 
 fn down(key: u16) -> bool {
     unsafe { GetKeyState(i32::from(key)) < 0 }
+}
+
+fn resize_edge(hit: u32) -> Option<(usize, *const u16)> {
+    match hit {
+        HTLEFT => Some((WMSZ_LEFT as usize, IDC_SIZEWE)),
+        HTRIGHT => Some((WMSZ_RIGHT as usize, IDC_SIZEWE)),
+        HTTOP => Some((WMSZ_TOP as usize, IDC_SIZENS)),
+        HTTOPLEFT => Some((WMSZ_TOPLEFT as usize, IDC_SIZENWSE)),
+        HTTOPRIGHT => Some((WMSZ_TOPRIGHT as usize, IDC_SIZENESW)),
+        HTBOTTOM => Some((WMSZ_BOTTOM as usize, IDC_SIZENS)),
+        HTBOTTOMLEFT => Some((WMSZ_BOTTOMLEFT as usize, IDC_SIZENESW)),
+        HTBOTTOMRIGHT => Some((WMSZ_BOTTOMRIGHT as usize, IDC_SIZENWSE)),
+        _ => None,
+    }
 }
 
 fn hit_chrome(hwnd: HWND, note: &Note, lp: LPARAM) -> u32 {
@@ -2851,7 +2881,7 @@ mod tests {
                 WS_EX_TOOLWINDOW,
                 class,
                 w!("Test"),
-                WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
+                NOTE_STYLE,
                 0,
                 0,
                 120,
@@ -3255,6 +3285,107 @@ mod tests {
         .unwrap();
 
         unsafe {
+            DestroyWindow(hwnd);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_window_omits_thickframe_and_preserves_edge_resize() {
+        unsafe extern "system" fn grow_timer(hwnd: HWND, _: u32, id: usize, _: u32) {
+            unsafe {
+                KillTimer(hwnd, id);
+                PostMessageW(hwnd, WM_KEYDOWN, VK_RIGHT as usize, 0);
+                PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN as usize, 0);
+                PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN as usize, 0);
+            }
+        }
+        unsafe extern "system" fn shrink_timer(hwnd: HWND, _: u32, id: usize, _: u32) {
+            unsafe {
+                KillTimer(hwnd, id);
+                for _ in 0..40 {
+                    PostMessageW(hwnd, WM_KEYDOWN, VK_LEFT as usize, 0);
+                    PostMessageW(hwnd, WM_KEYDOWN, VK_UP as usize, 0);
+                }
+                PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN as usize, 0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tackmd-no-thickframe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Note.md"), "Body").unwrap();
+
+        let _ = registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS);
+        let mut app = App {
+            controller: null_mut(),
+            store: Store::temporary(dir.clone()),
+            manager: null_mut(),
+            notes: BTreeMap::new(),
+            watcher: None,
+            taskbar_created: 0,
+            state_dirty: false,
+            benchmark: None,
+            exit_pending: false,
+            foreground_hook: null_mut(),
+            desktop_focused: false,
+        };
+        let rel = Path::new("Note.md");
+        app.show_note(rel, false).unwrap();
+        let hwnd = *app.notes.get(rel).unwrap();
+
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            assert_eq!(style & WS_THICKFRAME, 0);
+            assert_eq!(style & WS_MAXIMIZEBOX, 0);
+            assert_eq!(style & NOTE_STYLE, NOTE_STYLE);
+
+            let rect = window_rect(hwnd);
+            let mid_x = (rect.left + rect.right) / 2;
+            let mid_y = (rect.top + rect.bottom) / 2;
+            let edges = [
+                (rect.left + 1, mid_y, HTLEFT, IDC_SIZEWE),
+                (rect.right - 2, mid_y, HTRIGHT, IDC_SIZEWE),
+                (mid_x, rect.top + 1, HTTOP, IDC_SIZENS),
+                (rect.left + 1, rect.top + 1, HTTOPLEFT, IDC_SIZENWSE),
+                (rect.right - 2, rect.top + 1, HTTOPRIGHT, IDC_SIZENESW),
+                (mid_x, rect.bottom - 2, HTBOTTOM, IDC_SIZENS),
+                (rect.left + 1, rect.bottom - 2, HTBOTTOMLEFT, IDC_SIZENESW),
+                (rect.right - 2, rect.bottom - 2, HTBOTTOMRIGHT, IDC_SIZENWSE),
+            ];
+            for (x, y, expected_hit, expected_cursor) in edges {
+                let hit = SendMessageW(hwnd, WM_NCHITTEST, 0, packed(x, y));
+                assert_eq!(hit, expected_hit as LRESULT);
+                let handled = SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, hit as LPARAM);
+                assert_eq!(handled, 1);
+                assert_eq!(GetCursor(), LoadCursorW(null_mut(), expected_cursor));
+            }
+
+            SendMessageW(hwnd, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+            assert_eq!(IsZoomed(hwnd), 0);
+            SendMessageW(hwnd, WM_NCLBUTTONDBLCLK, HTTOP as usize, 0);
+            assert_eq!(IsZoomed(hwnd), 0);
+
+            let initial_w = rect.right - rect.left;
+            let initial_h = rect.bottom - rect.top;
+            SetTimer(hwnd, 100, 15, Some(grow_timer));
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT as usize, 0);
+            let grown = window_rect(hwnd);
+            assert!(grown.right - grown.left > initial_w);
+            assert!(grown.bottom - grown.top > initial_h);
+
+            SetTimer(hwnd, 101, 15, Some(shrink_timer));
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT as usize, 0);
+            let shrunk = window_rect(hwnd);
+            let dpi = with_note(hwnd, |note| {
+                assert_eq!(note.state.w, shrunk.right - shrunk.left);
+                assert_eq!(note.state.h, shrunk.bottom - shrunk.top);
+                note.dpi
+            })
+            .unwrap();
+            assert_eq!(shrunk.right - shrunk.left, scale(150, dpi));
+            assert_eq!(shrunk.bottom - shrunk.top, scale(100, dpi));
+
             DestroyWindow(hwnd);
         }
         let _ = fs::remove_dir_all(&dir);
