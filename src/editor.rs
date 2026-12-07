@@ -1143,6 +1143,7 @@ impl Layout {
         params: DrawParams<'_>,
     ) {
         let dpi = params.dpi;
+        let offset_x = params.left;
         let offset = params.top - ed.scroll;
         let selection = ed.selection();
         let visible: Vec<_> = self
@@ -1167,9 +1168,15 @@ impl Layout {
         }
         for run in &self.runs {
             let mut rect = run.rect;
+            rect.left += offset_x;
+            rect.right += offset_x;
             rect.top += offset;
             rect.bottom += offset;
-            if rect.bottom <= params.clip.top || rect.top >= params.clip.bottom {
+            if rect.bottom <= params.clip.top
+                || rect.top >= params.clip.bottom
+                || rect.right <= params.clip.left
+                || rect.left >= params.clip.right
+            {
                 continue;
             }
             let range = run.span.range();
@@ -1317,6 +1324,7 @@ pub struct Paint<'a> {
 }
 pub struct DrawParams<'a> {
     pub dpi: u32,
+    pub left: i32,
     pub top: i32,
     pub clip: RECT,
     pub focused: bool,

@@ -11,6 +11,7 @@ use crate::{
 use std::{
     cell::RefCell,
     collections::BTreeMap,
+    ffi::c_void,
     fs, io,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -19,10 +20,11 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         System::{Com::*, LibraryLoader::*, ProcessStatus::*, Threading::*},
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            Controls::MARGINS,
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             Shell::*,
@@ -34,6 +36,9 @@ use windows_sys::{
 
 const NOTE_CLASS: *const u16 = w!("tackmd.Note");
 const NOTE_STYLE: u32 = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
+const RESIZE_MARGIN_DIP: i32 = 8;
+const MAX_SCRATCH_BYTES: i32 = 600 * 1024;
+const MAX_SCRATCH_PIXELS: i32 = MAX_SCRATCH_BYTES / 4;
 const CONTROL_CLASS: *const u16 = w!("tackmd.Controller");
 const TRAY: u32 = WM_APP + 1;
 const CLOSE_NOTE: u32 = WM_APP + 2;
@@ -48,6 +53,7 @@ const OPEN_MANAGER: u32 = WM_APP + 10;
 const NEW_NOTE: u32 = WM_APP + 11;
 const REFRESH_MANAGER: u32 = WM_APP + 12;
 const SAVE_TIMER: usize = 1;
+const CARET_TIMER: usize = 2;
 const IDLE_TIMER: usize = 2;
 const WATCH_TIMER: usize = 3;
 const BENCH_TIMER: usize = 4;
@@ -80,18 +86,33 @@ struct Gdi {
     scratch: Scratch,
 }
 
-#[derive(Default)]
 struct Scratch {
     dc: HDC,
     bitmap: HBITMAP,
+    bits: *mut u32,
     width: i32,
     height: i32,
     last: Option<Instant>,
 }
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            dc: null_mut(),
+            bitmap: null_mut(),
+            bits: null_mut(),
+            width: 0,
+            height: 0,
+            last: None,
+        }
+    }
+}
 impl Scratch {
     fn begin(&mut self, target: HDC, rect: RECT) -> Option<(HDC, HGDIOBJ)> {
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) * 4 > 600 * 1024 {
+        if width <= 0
+            || height <= 0
+            || i64::from(width) * i64::from(height) * 4 > i64::from(MAX_SCRATCH_BYTES)
+        {
             return None;
         }
         unsafe {
@@ -101,21 +122,86 @@ impl Scratch {
             if self.dc.is_null() {
                 return None;
             }
-            if self.bitmap.is_null() || self.width != width || self.height != height {
+            if self.bitmap.is_null()
+                || self.bits.is_null()
+                || self.width != width
+                || self.height < height
+            {
                 if !self.bitmap.is_null() {
                     DeleteObject(self.bitmap);
+                    self.bitmap = null_mut();
+                    self.bits = null_mut();
+                    self.width = 0;
+                    self.height = 0;
                 }
-                self.bitmap = CreateCompatibleBitmap(target, width, height);
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width,
+                        biHeight: -height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut c_void = null_mut();
+                let bitmap =
+                    CreateDIBSection(target, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                if bitmap.is_null() || bits.is_null() {
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap);
+                    }
+                    return None;
+                }
+                self.bitmap = bitmap;
+                self.bits = bits.cast();
                 self.width = width;
                 self.height = height;
             }
-            if self.bitmap.is_null() {
-                return None;
-            }
+            std::ptr::write_bytes(self.bits, 0, (width * height) as usize);
             let previous = SelectObject(self.dc, self.bitmap);
             SetViewportOrgEx(self.dc, -rect.left, -rect.top, null_mut());
             self.last = Some(Instant::now());
             Some((self.dc, previous))
+        }
+    }
+    fn premultiply(&mut self, strip: RECT, region: RECT, alpha: u8) {
+        if self.bits.is_null() {
+            return;
+        }
+        let region = intersect_rect(strip, region);
+        if region.left >= region.right || region.top >= region.bottom {
+            return;
+        }
+        unsafe {
+            GdiFlush();
+        }
+        let stride = (strip.right - strip.left) as usize;
+        let strip_h = (strip.bottom - strip.top) as usize;
+        let x0 = (region.left - strip.left) as usize;
+        let x1 = (region.right - strip.left) as usize;
+        let y0 = (region.top - strip.top) as usize;
+        let y1 = (region.bottom - strip.top) as usize;
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, stride * strip_h) };
+        if alpha == 255 {
+            for y in y0..y1 {
+                for px in &mut pixels[y * stride + x0..y * stride + x1] {
+                    *px = (*px & 0x00ff_ffff) | 0xff00_0000;
+                }
+            }
+        } else {
+            let a = u32::from(alpha);
+            for y in y0..y1 {
+                for px in &mut pixels[y * stride + x0..y * stride + x1] {
+                    let p = *px;
+                    let b = ((p & 0xff) * a + 127) / 255;
+                    let g = (((p >> 8) & 0xff) * a + 127) / 255;
+                    let r = (((p >> 16) & 0xff) * a + 127) / 255;
+                    *px = b | (g << 8) | (r << 16) | (a << 24);
+                }
+            }
         }
     }
     fn end(&mut self, target: HDC, rect: RECT, previous: HGDIOBJ) {
@@ -165,6 +251,10 @@ struct Note {
     editor: Editor,
     dpi: u32,
     focused: bool,
+    has_caret: bool,
+    caret_bitmap: HBITMAP,
+    caret_visible: bool,
+    caret_rect: Option<RECT>,
     desktop: HWND,
     resistant: bool,
     normal_taskbar: bool,
@@ -177,19 +267,50 @@ struct Note {
     edit_rev: u64,
 }
 
+impl Drop for Note {
+    fn drop(&mut self) {
+        unsafe {
+            if self.has_caret {
+                DestroyCaret();
+            }
+            if !self.caret_bitmap.is_null() {
+                DeleteObject(self.caret_bitmap);
+            }
+        }
+    }
+}
+
 impl Note {
     fn protected(&self) -> bool {
         self.state.mode != Mode::Normal || self.resistant || !self.normal_taskbar
+    }
+    fn outer_margin(&self) -> i32 {
+        scale(RESIZE_MARGIN_DIP, self.dpi)
+    }
+    fn inner_rect(&self, hwnd: HWND) -> RECT {
+        let rect = client_rect(hwnd);
+        let margin = self.outer_margin();
+        RECT {
+            left: margin,
+            top: margin,
+            right: (rect.right - margin).max(margin),
+            bottom: (rect.bottom - margin).max(margin),
+        }
+    }
+    fn alpha_byte(&self) -> u8 {
+        let opacity = self.state.opacity.clamp(MIN_OPACITY, 100);
+        ((u32::from(opacity) * 255 + 50) / 100).clamp(1, 255) as u8
     }
     fn title_height(&self) -> i32 {
         scale(31, self.dpi)
     }
     fn new_note_button(&self) -> RECT {
+        let margin = self.outer_margin();
         RECT {
-            left: scale(5, self.dpi),
-            top: scale(5, self.dpi),
-            right: scale(29, self.dpi),
-            bottom: self.title_height(),
+            left: margin + scale(5, self.dpi),
+            top: margin + scale(5, self.dpi),
+            right: margin + scale(29, self.dpi),
+            bottom: margin + self.title_height(),
         }
     }
     fn disk_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
@@ -664,7 +785,7 @@ impl App {
         let caption = wide(&title);
         let disk_state = storage::state_from_text(&text);
         let mut state = disk_state.unwrap_or_default();
-        let dpi = unsafe { GetDpiForSystem() }.max(96);
+        let dpi = dpi_for_state(state);
         if state.x == i32::MIN || !on_monitor(state) {
             let work = work_area();
             let index = self.notes.len() as i32;
@@ -689,6 +810,10 @@ impl App {
             editor,
             dpi,
             focused: false,
+            has_caret: false,
+            caret_bitmap: null_mut(),
+            caret_visible: false,
+            caret_rect: None,
             desktop: null_mut(),
             resistant,
             normal_taskbar: self.store.normal_taskbar,
@@ -702,16 +827,17 @@ impl App {
             edit_rev: 0,
         };
         let note = Box::into_raw(Box::new(RefCell::new(note)));
+        let (wx, wy, ww, wh) = expanded_window_bounds(state, dpi);
         let hwnd = unsafe {
             CreateWindowExW(
                 extended_style(state.mode, self.store.normal_taskbar),
                 NOTE_CLASS,
                 caption.as_ptr(),
                 NOTE_STYLE,
-                state.x,
-                state.y,
-                state.w,
-                state.h,
+                wx,
+                wy,
+                ww,
+                wh,
                 null_mut(),
                 null_mut(),
                 GetModuleHandleW(null()),
@@ -729,8 +855,24 @@ impl App {
         }
         self.notes.insert(relative.to_owned(), hwnd);
         self.store.states.insert(relative.to_owned(), state);
+        let actual_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        if actual_dpi != dpi {
+            let (wx, wy, ww, wh) = expanded_window_bounds(state, actual_dpi);
+            with_note(hwnd, |note| note.dpi = actual_dpi);
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
         with_note(hwnd, |note| {
-            note.dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            note.dpi = actual_dpi;
             apply_mode(hwnd, note);
             unsafe {
                 DragAcceptFiles(hwnd, 1);
@@ -1711,6 +1853,7 @@ fn apply_mode(hwnd: HWND, note: &mut Note) {
             if visible {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
+            configure_dwm(hwnd);
         }
         if note.over_desktop {
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
@@ -1723,25 +1866,73 @@ fn apply_mode(hwnd: HWND, note: &mut Note) {
         }
         InvalidateRect(hwnd, null(), 0);
     }
-    apply_opacity(hwnd, note.state.opacity, false);
     note.pending_mode = false;
 }
 
-fn apply_opacity(hwnd: HWND, opacity: u8, keep_layered: bool) {
-    let opacity = opacity.clamp(MIN_OPACITY, 100);
-    unsafe {
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if opacity >= 100 && !keep_layered {
-            if ex & WS_EX_LAYERED != 0 {
-                SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
+fn intersect_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
+fn dpi_for_state(state: State) -> u32 {
+    if state.x != i32::MIN {
+        let rect = RECT {
+            left: state.x,
+            top: state.y,
+            right: state.x.saturating_add(state.w.max(1)),
+            bottom: state.y.saturating_add(state.h.max(1)),
+        };
+        unsafe {
+            let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+            if !monitor.is_null() {
+                let mut dpi_x = 96;
+                let mut dpi_y = 96;
+                if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) >= 0 {
+                    return dpi_x.max(96);
+                }
             }
-        } else {
-            if ex & WS_EX_LAYERED == 0 {
-                SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
-            }
-            let alpha = ((u32::from(opacity) * 255 + 50) / 100).clamp(1, 255) as u8;
-            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
         }
+    }
+    unsafe { GetDpiForSystem() }.max(96)
+}
+
+fn expanded_window_bounds(state: State, dpi: u32) -> (i32, i32, i32, i32) {
+    let margin = scale(RESIZE_MARGIN_DIP, dpi);
+    (
+        state.x - margin,
+        state.y - margin,
+        state.w + margin * 2,
+        state.h + margin * 2,
+    )
+}
+
+fn configure_dwm(hwnd: HWND) {
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    let corner = DWMWCP_DONOTROUND;
+    let border = DWMWA_COLOR_NONE;
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&border as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 }
 
@@ -1781,16 +1972,34 @@ pub fn set_note_custom_color(hwnd: HWND, color: u32) {
 }
 
 pub fn set_note_opacity(hwnd: HWND, opacity: u8, commit: bool) {
-    with_note(hwnd, |note| {
-        note.state.opacity = opacity.clamp(MIN_OPACITY, 100);
-        apply_opacity(hwnd, note.state.opacity, !commit);
+    let changed = with_note(hwnd, |note| {
+        let previous = note.state.opacity;
+        let next = opacity.clamp(MIN_OPACITY, 100);
+        note.state.opacity = next;
+        if note.focused && (previous < 100) != (next < 100) {
+            focus_caret(hwnd, note);
+        }
         if commit {
             note.state_dirty = true;
             unsafe {
                 PostMessageW(note.controller, STATE_DIRTY, 0, 0);
             }
         }
-    });
+        if previous != next {
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if changed {
+        unsafe {
+            UpdateWindow(hwnd);
+        }
+    }
 }
 
 fn capture(hwnd: HWND, note: &mut Note) -> bool {
@@ -1800,11 +2009,12 @@ fn capture(hwnd: HWND, note: &mut Note) -> bool {
         }
     }
     let rect = window_rect(hwnd);
+    let margin = note.outer_margin();
     let (x, y, w, h) = (
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
+        rect.left + margin,
+        rect.top + margin,
+        (rect.right - rect.left - margin * 2).max(1),
+        (rect.bottom - rect.top - margin * 2).max(1),
     );
     if (note.state.x, note.state.y, note.state.w, note.state.h) == (x, y, w, h) {
         return false;
@@ -1853,6 +2063,17 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let params = (*(lp as *const CREATESTRUCTW)).lpCreateParams;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, params as isize);
         },
+        WM_CREATE => {
+            configure_dwm(hwnd);
+            return 0;
+        }
+        WM_DWMCOMPOSITIONCHANGED => {
+            configure_dwm(hwnd);
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return 0;
+        }
         WM_NCDESTROY => unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         },
@@ -1877,22 +2098,24 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_GETMINMAXINFO => {
             with_note(hwnd, |note| unsafe {
                 let sizes = &mut *(lp as *mut MINMAXINFO);
-                sizes.ptMinTrackSize.x = scale(150, note.dpi);
-                sizes.ptMinTrackSize.y = scale(100, note.dpi);
+                let margin = note.outer_margin();
+                sizes.ptMinTrackSize.x = scale(150, note.dpi) + margin * 2;
+                sizes.ptMinTrackSize.y = scale(100, note.dpi) + margin * 2;
             });
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             with_note(hwnd, |note| {
                 note.focused = msg == WM_SETFOCUS;
+                if note.focused {
+                    focus_caret(hwnd, note);
+                } else {
+                    note.image_click = None;
+                    note.caret_visible = false;
+                    note.caret_rect = None;
+                    destroy_caret(hwnd, note);
+                    note.editor.high_surrogate = 0;
+                }
                 unsafe {
-                    if note.focused {
-                        CreateCaret(hwnd, null_mut(), scale(1, note.dpi), scale(17, note.dpi));
-                        ShowCaret(hwnd);
-                    } else {
-                        note.image_click = None;
-                        DestroyCaret();
-                        note.editor.high_surrogate = 0;
-                    }
                     InvalidateRect(hwnd, null(), 0);
                 }
             });
@@ -1945,9 +2168,12 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         ed.select(position, shift);
                     }
                     (VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT, _) => {
-                        let page =
-                            (client_rect(hwnd).bottom - note.title_height() - scale(21, note.dpi))
-                                .max(1);
+                        let inner = note.inner_rect(hwnd);
+                        let page = (inner.bottom
+                            - inner.top
+                            - note.title_height()
+                            - scale(21, note.dpi))
+                        .max(1);
                         let amount = match key {
                             VK_UP => -1,
                             VK_DOWN => 1,
@@ -2024,8 +2250,10 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     return;
                 }
                 let (x, y) = point(lp);
-                if y < note.title_height() || y >= client_rect(hwnd).bottom {
-                    let offset = if y < note.title_height() { -1 } else { 1 };
+                let inner = note.inner_rect(hwnd);
+                let content_top = inner.top + note.title_height();
+                if y < content_top || y >= inner.bottom {
+                    let offset = if y < content_top { -1 } else { 1 };
                     scroll(hwnd, note, scale(16, note.dpi) * offset);
                 }
                 if let Some((position, _)) = editor_hit(hwnd, note, x, y, false) {
@@ -2056,12 +2284,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_CONTEXTMENU | CONTEXT => {
             with_note(hwnd, |note| note.image_click = None);
-            let (mut x, mut y) = point(lp);
-            if (x, y) == (-1, -1) {
-                let rect = window_rect(hwnd);
-                x = rect.left + 12;
-                y = rect.top + 31;
-            }
+            let (x, y) = context_menu_origin(hwnd, lp);
             let pin_only = msg == CONTEXT && wp == 1;
             note_context(hwnd, x, y, pin_only);
             return 0;
@@ -2077,7 +2300,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                     if unsafe { PtInRect(&note.new_note_button(), cursor) } != 0 {
                         IDC_HAND
-                    } else if cursor.y < note.title_height() {
+                    } else if cursor.y < note.inner_rect(hwnd).top + note.title_height() {
                         IDC_ARROW
                     } else {
                         IDC_IBEAM
@@ -2135,11 +2358,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             with_note(hwnd, |note| {
                 if note.focused {
-                    unsafe {
-                        DestroyCaret();
-                        CreateCaret(hwnd, null_mut(), scale(1, note.dpi), scale(17, note.dpi));
-                        ShowCaret(hwnd);
-                    }
+                    focus_caret(hwnd, note);
                 }
                 unsafe {
                     InvalidateRect(hwnd, null(), 0);
@@ -2193,6 +2412,30 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             save_note(hwnd);
             return 0;
         }
+        WM_TIMER if wp == CARET_TIMER => {
+            with_note(hwnd, |note| {
+                if note.focused && note.state.opacity < 100 {
+                    note.caret_visible = !note.caret_visible;
+                    if let Some(mut rc) = note.caret_rect {
+                        let inner = note.inner_rect(hwnd);
+                        rc.left = (rc.left - 2).max(inner.left);
+                        rc.right = (rc.right + 2).min(inner.right);
+                        rc.top = rc.top.max(inner.top + note.title_height());
+                        rc.bottom = rc.bottom.min(inner.bottom);
+                        if rc.left < rc.right && rc.top < rc.bottom {
+                            unsafe {
+                                InvalidateRect(hwnd, &rc, 0);
+                            }
+                        }
+                    }
+                } else {
+                    unsafe {
+                        KillTimer(hwnd, CARET_TIMER);
+                    }
+                }
+            });
+            return 0;
+        }
         SAVE_NOW => {
             save_note(hwnd);
             return 0;
@@ -2244,7 +2487,7 @@ fn hit_chrome(hwnd: HWND, note: &Note, lp: LPARAM) -> u32 {
         ScreenToClient(hwnd, &mut pt);
     }
     let rect = client_rect(hwnd);
-    let edge = scale(5, note.dpi);
+    let edge = note.outer_margin() + scale(1, note.dpi);
     if unsafe { IsZoomed(hwnd) == 0 } {
         let sides = (pt.x < edge, pt.x >= rect.right - edge);
         if pt.y < edge {
@@ -2272,14 +2515,122 @@ fn hit_chrome(hwnd: HWND, note: &Note, lp: LPARAM) -> u32 {
             return HTRIGHT;
         }
     }
-    if pt.y < note.title_height()
-        && pt.x < rect.right - scale(94, note.dpi)
+    let inner = note.inner_rect(hwnd);
+    if pt.y < inner.top + note.title_height()
+        && pt.x < inner.right - scale(94, note.dpi)
         && unsafe { PtInRect(&note.new_note_button(), pt) } == 0
     {
         HTCAPTION
     } else {
         HTCLIENT
     }
+}
+
+fn paint_titlebar(
+    dc: HDC,
+    note: &Note,
+    title_rect: RECT,
+    palette: Palette,
+    fonts: &mut Fonts,
+    brushes: &mut Brushes,
+    icons: &mut Icons,
+) {
+    brushes.fill(dc, title_rect, palette.title);
+    let new_note = note.new_note_button();
+    icons.draw(
+        dc,
+        '\u{E710}',
+        RECT {
+            top: title_rect.top,
+            ..new_note
+        },
+        14,
+        note.dpi,
+        palette.text,
+    );
+    let label_rect = RECT {
+        left: new_note.right + scale(5, note.dpi),
+        right: title_rect.right - scale(98, note.dpi),
+        ..title_rect
+    };
+    draw_text(
+        dc,
+        fonts.get(note.dpi, 0, 1),
+        &note.title,
+        label_rect,
+        palette.text,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    let color_rect = RECT {
+        left: title_rect.right - scale(93, note.dpi),
+        right: title_rect.right - scale(64, note.dpi),
+        ..title_rect
+    };
+    icons.draw(dc, '\u{E790}', color_rect, 13, note.dpi, palette.text);
+    let pin = match note.state.mode {
+        Mode::Desktop => '\u{E896}',
+        Mode::Normal => '\u{E737}',
+        Mode::Top => '\u{E898}',
+    };
+    let pin_rect = RECT {
+        left: title_rect.right - scale(64, note.dpi),
+        right: title_rect.right - scale(35, note.dpi),
+        ..title_rect
+    };
+    icons.draw(dc, pin, pin_rect, 13, note.dpi, palette.text);
+    let close = RECT {
+        left: title_rect.right - scale(35, note.dpi),
+        ..title_rect
+    };
+    icons.draw(dc, '\u{E8BB}', close, 12, note.dpi, palette.text);
+}
+
+fn paint_scrollbar(
+    dc: HDC,
+    note: &Note,
+    viewport: RECT,
+    layout_height: i32,
+    palette: Palette,
+    brushes: &mut Brushes,
+) {
+    let view = (viewport.bottom - viewport.top).max(0);
+    let max_scroll = (layout_height - view).max(0);
+    if max_scroll != 0 && view > 0 {
+        let thumb = (view * view / layout_height)
+            .max(scale(15, note.dpi))
+            .min(view);
+        let y = viewport.top
+            + (i64::from(view - thumb) * i64::from(note.editor.scroll) / i64::from(max_scroll))
+                as i32;
+        brushes.fill(
+            dc,
+            RECT {
+                left: viewport.right - scale(4, note.dpi),
+                right: viewport.right - scale(2, note.dpi),
+                top: y,
+                bottom: y + thumb,
+            },
+            palette.muted,
+        );
+    }
+}
+
+fn context_menu_origin(hwnd: HWND, lp: LPARAM) -> (i32, i32) {
+    let (mut x, mut y) = point(lp);
+    if (x, y) == (-1, -1) {
+        let rect = window_rect(hwnd);
+        let (margin, text_x, title_h) = with_note(hwnd, |note| {
+            (
+                note.outer_margin(),
+                scale(12, note.dpi),
+                note.title_height(),
+            )
+        })
+        .unwrap_or((0, 12, 31));
+        x = rect.left + margin + text_x;
+        y = rect.top + margin + title_h;
+    }
+    (x, y)
 }
 
 fn paint(hwnd: HWND, note: &mut Note) {
@@ -2291,6 +2642,16 @@ fn paint(hwnd: HWND, note: &mut Note) {
     unsafe {
         HideCaret(hwnd);
     }
+    paint_to_dc(hwnd, note, target, paint.rcPaint);
+    unsafe {
+        if note.focused {
+            ShowCaret(hwnd);
+        }
+        EndPaint(hwnd, &paint);
+    }
+}
+
+fn paint_to_dc(hwnd: HWND, note: &mut Note, target: HDC, clip: RECT) {
     GDI.with(|cell| {
         let Ok(mut gdi) = cell.try_borrow_mut() else {
             return;
@@ -2303,140 +2664,224 @@ fn paint(hwnd: HWND, note: &mut Note) {
             layout,
             scratch,
         } = &mut *gdi;
-        let clip = paint.rcPaint;
-        let buffer = scratch.begin(target, clip);
-        let dc = buffer.map_or(target, |(dc, _)| dc);
-        let saved = unsafe { SaveDC(dc) };
-        let rect = client_rect(hwnd);
-        let palette = Palette::custom(note.state.color);
-        let top = note.title_height();
-        brushes.fill(dc, clip, palette.paper);
-        if clip.top < top {
-            let title_rect = RECT {
-                bottom: top,
-                ..rect
-            };
-            brushes.fill(dc, title_rect, palette.title);
-            let new_note = note.new_note_button();
-            icons.draw(
-                dc,
-                '\u{E710}',
-                RECT {
-                    top: title_rect.top,
-                    ..new_note
-                },
-                14,
-                note.dpi,
-                palette.text,
-            );
-            let label_rect = RECT {
-                left: new_note.right + scale(5, note.dpi),
-                right: rect.right - scale(98, note.dpi),
-                ..title_rect
-            };
-            draw_text(
-                dc,
-                fonts.get(note.dpi, 0, 1),
-                &note.title,
-                label_rect,
-                palette.text,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-            );
-            let color_rect = RECT {
-                left: rect.right - scale(93, note.dpi),
-                right: rect.right - scale(64, note.dpi),
-                ..title_rect
-            };
-            icons.draw(dc, '\u{E790}', color_rect, 13, note.dpi, palette.text);
-            let pin = match note.state.mode {
-                Mode::Desktop => '\u{E896}',
-                Mode::Normal => '\u{E737}',
-                Mode::Top => '\u{E898}',
-            };
-            let pin_rect = RECT {
-                left: rect.right - scale(64, note.dpi),
-                right: rect.right - scale(35, note.dpi),
-                ..title_rect
-            };
-            icons.draw(dc, pin, pin_rect, 13, note.dpi, palette.text);
-            let close = RECT {
-                left: rect.right - scale(35, note.dpi),
-                ..title_rect
-            };
-            icons.draw(dc, '\u{E8BB}', close, 12, note.dpi, palette.text);
+        let clip_w = clip.right - clip.left;
+        let clip_h = clip.bottom - clip.top;
+        if clip_w <= 0 || clip_h <= 0 {
+            return;
         }
-        if clip.bottom > top {
-            unsafe {
-                IntersectClipRect(dc, 0, top, rect.right, rect.bottom);
-            }
+        let inner = note.inner_rect(hwnd);
+        let content_top = inner.top + note.title_height();
+        let palette = Palette::custom(note.state.color);
+        let alpha = note.alpha_byte();
+        let view = (inner.bottom - content_top).max(0);
+        let inner_w = (inner.right - inner.left).max(0);
+
+        let clip_inner = intersect_rect(clip, inner);
+        let has_content = clip_inner.top < clip_inner.bottom
+            && clip_inner.bottom > content_top
+            && clip_inner.left < clip_inner.right;
+        let mut caret_rect = None;
+        if has_content {
+            let saved_target = unsafe { SaveDC(target) };
             layout.build(
-                dc,
+                target,
                 &note.editor,
                 fonts,
                 images,
                 LayoutParams {
                     dpi: note.dpi,
-                    width: rect.right,
+                    width: inner_w,
                     focused: note.focused,
                     file: &note.path,
                 },
             );
-            let view = (rect.bottom - top).max(0);
             note.editor.scroll = note.editor.scroll.min((layout.height - view).max(0));
-            layout.draw(
-                dc,
-                &note.editor,
-                &mut Paint {
-                    fonts,
-                    brushes,
-                    images,
-                },
-                DrawParams {
-                    dpi: note.dpi,
-                    top,
-                    clip,
-                    focused: note.focused,
-                    palette,
-                    hwnd,
-                    viewport: RECT { top, ..rect },
-                    file: &note.path,
-                },
-            );
-            let max_scroll = (layout.height - view).max(0);
-            if max_scroll != 0 && view > 0 {
-                let thumb = (view * view / layout.height)
-                    .max(scale(15, note.dpi))
-                    .min(view);
-                let y = top
-                    + (i64::from(view - thumb) * i64::from(note.editor.scroll)
-                        / i64::from(max_scroll)) as i32;
-                brushes.fill(
-                    dc,
-                    RECT {
-                        left: rect.right - scale(4, note.dpi),
-                        right: rect.right - scale(2, note.dpi),
-                        top: y,
-                        bottom: y + thumb,
-                    },
-                    palette.muted,
-                );
-            }
             if note.focused {
-                position_caret(hwnd, note, layout.caret(dc, &note.editor, fonts, note.dpi));
+                let caret = layout.caret(target, &note.editor, fonts, note.dpi);
+                position_caret(hwnd, note, caret);
+                let rect = caret_client_rect(note, inner, caret);
+                note.caret_rect = Some(rect);
+                if note.state.opacity < 100 && note.caret_visible {
+                    caret_rect = Some(rect);
+                }
+            } else {
+                note.caret_rect = None;
+            }
+            unsafe {
+                RestoreDC(target, saved_target);
             }
         }
-        unsafe {
-            RestoreDC(dc, saved);
-        }
-        if let Some((_, previous)) = buffer {
-            scratch.end(target, clip, previous);
+
+        let max_strip_w = clip_w.min(MAX_SCRATCH_PIXELS);
+        let mut sx0 = clip.left;
+        while sx0 < clip.right {
+            let sx1 = (sx0 + max_strip_w).min(clip.right);
+            let strip_w = sx1 - sx0;
+            let max_strip_h = (MAX_SCRATCH_PIXELS / strip_w).max(1);
+            let mut sy0 = clip.top;
+            while sy0 < clip.bottom {
+                let sy1 = (sy0 + max_strip_h).min(clip.bottom);
+                let strip = RECT {
+                    left: sx0,
+                    top: sy0,
+                    right: sx1,
+                    bottom: sy1,
+                };
+                let Some((dc, previous)) = scratch.begin(target, strip) else {
+                    sy0 = sy1;
+                    continue;
+                };
+                let strip_inner = intersect_rect(strip, inner);
+                if strip_inner.left < strip_inner.right && strip_inner.top < strip_inner.bottom {
+                    let saved = unsafe { SaveDC(dc) };
+                    unsafe {
+                        IntersectClipRect(
+                            dc,
+                            strip_inner.left,
+                            strip_inner.top,
+                            strip_inner.right,
+                            strip_inner.bottom,
+                        );
+                    }
+                    brushes.fill(dc, strip_inner, palette.paper);
+                    if strip_inner.top < content_top {
+                        paint_titlebar(
+                            dc,
+                            note,
+                            RECT {
+                                bottom: content_top,
+                                ..inner
+                            },
+                            palette,
+                            fonts,
+                            brushes,
+                            icons,
+                        );
+                    }
+                    if strip_inner.bottom > content_top {
+                        let viewport = RECT {
+                            top: content_top,
+                            ..inner
+                        };
+                        unsafe {
+                            IntersectClipRect(
+                                dc,
+                                viewport.left,
+                                viewport.top,
+                                viewport.right,
+                                viewport.bottom,
+                            );
+                        }
+                        layout.draw(
+                            dc,
+                            &note.editor,
+                            &mut Paint {
+                                fonts,
+                                brushes,
+                                images,
+                            },
+                            DrawParams {
+                                dpi: note.dpi,
+                                left: inner.left,
+                                top: content_top,
+                                clip: strip_inner,
+                                focused: note.focused,
+                                palette,
+                                hwnd,
+                                viewport,
+                                file: &note.path,
+                            },
+                        );
+                        paint_scrollbar(dc, note, viewport, layout.height, palette, brushes);
+                        if let Some(caret) = caret_rect {
+                            brushes.fill(dc, caret, palette.text);
+                        }
+                    }
+                    unsafe {
+                        RestoreDC(dc, saved);
+                    }
+                }
+                scratch.premultiply(strip, strip_inner, alpha);
+                scratch.end(target, strip, previous);
+                sy0 = sy1;
+            }
+            sx0 = sx1;
         }
     });
+}
+
+fn focus_caret(hwnd: HWND, note: &mut Note) {
+    note.caret_visible = true;
+    sync_caret(hwnd, note);
+    if let Some(caret) = with_layout(hwnd, note, |gdi, dc, ed| {
+        gdi.layout.caret(dc, ed, &mut gdi.fonts, note.dpi)
+    }) {
+        position_caret(hwnd, note, caret);
+        note.caret_rect = Some(caret_client_rect(note, note.inner_rect(hwnd), caret));
+    }
+}
+
+fn sync_caret(hwnd: HWND, note: &mut Note) {
+    destroy_caret(hwnd, note);
+    if !note.focused {
+        return;
+    }
+    let w = scale(1, note.dpi).max(1);
+    let h = scale(17, note.dpi).max(1);
     unsafe {
-        if note.focused {
+        if note.state.opacity < 100 {
+            let row_bytes = (((w + 15) / 16) * 2) as usize;
+            let zeros = vec![0u8; row_bytes * h as usize];
+            let bmp = CreateBitmap(w, h, 1, 1, zeros.as_ptr().cast());
+            note.caret_bitmap = bmp;
+            CreateCaret(hwnd, bmp, w, h);
+            note.has_caret = true;
+            ShowCaret(hwnd);
+            restart_caret_timer(hwnd);
+        } else {
+            CreateCaret(hwnd, null_mut(), w, h);
+            note.has_caret = true;
             ShowCaret(hwnd);
         }
-        EndPaint(hwnd, &paint);
+    }
+}
+
+fn destroy_caret(hwnd: HWND, note: &mut Note) {
+    unsafe {
+        if !hwnd.is_null() {
+            KillTimer(hwnd, CARET_TIMER);
+        }
+        if note.has_caret {
+            DestroyCaret();
+            note.has_caret = false;
+        }
+        if !note.caret_bitmap.is_null() {
+            DeleteObject(note.caret_bitmap);
+            note.caret_bitmap = null_mut();
+        }
+    }
+}
+
+fn restart_caret_timer(hwnd: HWND) {
+    unsafe {
+        let blink = GetCaretBlinkTime();
+        if blink != 0 && blink != u32::MAX {
+            SetTimer(hwnd, CARET_TIMER, blink, None);
+        } else {
+            KillTimer(hwnd, CARET_TIMER);
+        }
+    }
+}
+
+fn caret_client_rect(note: &Note, inner: RECT, (x, y, height): (i32, i32, i32)) -> RECT {
+    let top = inner.top + note.title_height();
+    let cx = inner.left + x;
+    let cy = top + y + (height - scale(17, note.dpi)) / 2 - note.editor.scroll;
+    RECT {
+        left: cx,
+        top: cy,
+        right: cx + scale(1, note.dpi).max(1),
+        bottom: cy + scale(17, note.dpi).max(1),
     }
 }
 
@@ -2467,7 +2912,7 @@ fn with_layout_focus<T>(
             layout,
             ..
         } = &mut *gdi;
-        let rect = client_rect(hwnd);
+        let inner = note.inner_rect(hwnd);
         layout.build(
             dc,
             &note.editor,
@@ -2475,7 +2920,7 @@ fn with_layout_focus<T>(
             images,
             LayoutParams {
                 dpi: note.dpi,
-                width: rect.right,
+                width: (inner.right - inner.left).max(0),
                 focused,
                 file: &note.path,
             },
@@ -2489,14 +2934,15 @@ fn with_layout_focus<T>(
     })
 }
 
-fn position_caret(hwnd: HWND, note: &Note, (x, y, height): (i32, i32, i32)) {
-    let top = note.title_height();
-    let y = top + y + (height - scale(17, note.dpi)) / 2 - note.editor.scroll;
+fn position_caret(hwnd: HWND, note: &Note, caret: (i32, i32, i32)) {
+    let inner = note.inner_rect(hwnd);
+    let top = inner.top + note.title_height();
+    let rect = caret_client_rect(note, inner, caret);
     unsafe {
         SetCaretPos(
-            x,
-            if y >= top && y < client_rect(hwnd).bottom {
-                y
+            rect.left,
+            if rect.top >= top && rect.top < inner.bottom {
+                rect.top
             } else {
                 -100
             },
@@ -2514,6 +2960,10 @@ fn refresh_editor(hwnd: HWND, note: &mut Note, changed: bool, reveal: bool) {
             }
         }
     }
+    if note.focused && note.state.opacity < 100 {
+        note.caret_visible = true;
+        restart_caret_timer(hwnd);
+    }
     if reveal
         && let Some((caret, total)) = with_layout(hwnd, note, |gdi, dc, ed| {
             (
@@ -2522,7 +2972,8 @@ fn refresh_editor(hwnd: HWND, note: &mut Note, changed: bool, reveal: bool) {
             )
         })
     {
-        let view = (client_rect(hwnd).bottom - note.title_height()).max(0);
+        let inner = note.inner_rect(hwnd);
+        let view = (inner.bottom - inner.top - note.title_height()).max(0);
         let (_, y, height) = caret;
         if y < note.editor.scroll {
             note.editor.scroll = y;
@@ -2533,6 +2984,7 @@ fn refresh_editor(hwnd: HWND, note: &mut Note, changed: bool, reveal: bool) {
         note.editor.scroll = note.editor.scroll.clamp(0, (total - view).max(0));
         if note.focused {
             position_caret(hwnd, note, caret);
+            note.caret_rect = Some(caret_client_rect(note, inner, caret));
         }
     }
     unsafe {
@@ -2542,7 +2994,8 @@ fn refresh_editor(hwnd: HWND, note: &mut Note, changed: bool, reveal: bool) {
 
 fn scroll(hwnd: HWND, note: &mut Note, delta: i32) {
     if let Some(height) = with_layout(hwnd, note, |gdi, _, _| gdi.layout.height) {
-        let area = (client_rect(hwnd).bottom - note.title_height()).max(0);
+        let inner = note.inner_rect(hwnd);
+        let area = (inner.bottom - inner.top - note.title_height()).max(0);
         note.editor.scroll = (note.editor.scroll + delta).clamp(0, (height - area).max(0));
         unsafe {
             InvalidateRect(hwnd, null(), 0);
@@ -2551,14 +3004,15 @@ fn scroll(hwnd: HWND, note: &mut Note, delta: i32) {
 }
 
 fn editor_hit(hwnd: HWND, note: &Note, x: i32, y: i32, formatted: bool) -> Option<(usize, Action)> {
+    let inner = note.inner_rect(hwnd);
     with_layout_focus(hwnd, note, note.focused && !formatted, |gdi, dc, ed| {
         gdi.layout.hit(
             dc,
             ed,
             &mut gdi.fonts,
             note.dpi,
-            x,
-            y - note.title_height() + ed.scroll,
+            x - inner.left,
+            y - (inner.top + note.title_height()) + ed.scroll,
         )
     })
 }
@@ -2590,8 +3044,13 @@ fn click_action(hwnd: HWND, lp: LPARAM, double: bool) -> Option<Vec<u16>> {
     let mut open_appearance = None;
     with_note(hwnd, |note| {
         let pending_image = note.image_click.take();
-        if y < note.title_height() {
-            let right = client_rect(hwnd).right;
+        let inner = note.inner_rect(hwnd);
+        let content_top = inner.top + note.title_height();
+        if y < content_top {
+            let right = inner.right;
+            if y < inner.top || x < inner.left || x >= right {
+                return;
+            }
             if unsafe { PtInRect(&note.new_note_button(), POINT { x, y }) } != 0 {
                 if !double {
                     unsafe {
@@ -2603,10 +3062,7 @@ fn click_action(hwnd: HWND, lp: LPARAM, double: bool) -> Option<Vec<u16>> {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             } else if x >= right - scale(64, note.dpi) {
-                let mut location = POINT {
-                    x,
-                    y: note.title_height(),
-                };
+                let mut location = POINT { x, y: content_top };
                 unsafe {
                     ClientToScreen(hwnd, &mut location);
                     PostMessageW(hwnd, CONTEXT, 1, packed(location.x, location.y));
@@ -2614,11 +3070,11 @@ fn click_action(hwnd: HWND, lp: LPARAM, double: bool) -> Option<Vec<u16>> {
             } else if x >= right - scale(93, note.dpi) {
                 let mut top_left = POINT {
                     x: right - scale(93, note.dpi),
-                    y: 0,
+                    y: inner.top,
                 };
                 let mut bottom_right = POINT {
                     x: right - scale(64, note.dpi),
-                    y: note.title_height(),
+                    y: content_top,
                 };
                 unsafe {
                     ClientToScreen(hwnd, &mut top_left);
@@ -3209,9 +3665,10 @@ mod tests {
                         if let (_, Action::Image(_)) =
                             gdi.layout.hit(dc, ed, &mut gdi.fonts, note.dpi, x, y)
                         {
+                            let margin = note.outer_margin();
                             return POINT {
-                                x,
-                                y: y + note.title_height(),
+                                x: x + margin,
+                                y: y + margin + note.title_height(),
                             };
                         }
                     }
@@ -3248,9 +3705,10 @@ mod tests {
         let raw_pt = with_note(hwnd, |note| {
             with_layout(hwnd, note, |gdi, dc, ed| {
                 let (cx, cy, _) = gdi.layout.caret(dc, ed, &mut gdi.fonts, note.dpi);
+                let margin = note.outer_margin();
                 POINT {
-                    x: cx,
-                    y: cy + note.title_height() + 2,
+                    x: cx + margin,
+                    y: cy + margin + note.title_height() + 2,
                 }
             })
             .unwrap()
@@ -3303,7 +3761,7 @@ mod tests {
         unsafe extern "system" fn shrink_timer(hwnd: HWND, _: u32, id: usize, _: u32) {
             unsafe {
                 KillTimer(hwnd, id);
-                for _ in 0..40 {
+                for _ in 0..250 {
                     PostMessageW(hwnd, WM_KEYDOWN, VK_LEFT as usize, 0);
                     PostMessageW(hwnd, WM_KEYDOWN, VK_UP as usize, 0);
                 }
@@ -3341,17 +3799,28 @@ mod tests {
             assert_eq!(style & NOTE_STYLE, NOTE_STYLE);
 
             let rect = window_rect(hwnd);
+            let (margin, dpi) = with_note(hwnd, |note| (note.outer_margin(), note.dpi)).unwrap();
             let mid_x = (rect.left + rect.right) / 2;
             let mid_y = (rect.top + rect.bottom) / 2;
             let edges = [
-                (rect.left + 1, mid_y, HTLEFT, IDC_SIZEWE),
-                (rect.right - 2, mid_y, HTRIGHT, IDC_SIZEWE),
-                (mid_x, rect.top + 1, HTTOP, IDC_SIZENS),
-                (rect.left + 1, rect.top + 1, HTTOPLEFT, IDC_SIZENWSE),
-                (rect.right - 2, rect.top + 1, HTTOPRIGHT, IDC_SIZENESW),
-                (mid_x, rect.bottom - 2, HTBOTTOM, IDC_SIZENS),
-                (rect.left + 1, rect.bottom - 2, HTBOTTOMLEFT, IDC_SIZENESW),
-                (rect.right - 2, rect.bottom - 2, HTBOTTOMRIGHT, IDC_SIZENWSE),
+                // Outer transparent ring
+                (rect.left, mid_y, HTLEFT, IDC_SIZEWE),
+                (rect.right - 1, mid_y, HTRIGHT, IDC_SIZEWE),
+                (mid_x, rect.top, HTTOP, IDC_SIZENS),
+                (rect.left, rect.top, HTTOPLEFT, IDC_SIZENWSE),
+                (rect.right - 1, rect.top, HTTOPRIGHT, IDC_SIZENESW),
+                (mid_x, rect.bottom - 1, HTBOTTOM, IDC_SIZENS),
+                (rect.left, rect.bottom - 1, HTBOTTOMLEFT, IDC_SIZENESW),
+                (rect.right - 1, rect.bottom - 1, HTBOTTOMRIGHT, IDC_SIZENWSE),
+                // 1-DIP inner edge
+                (rect.left + margin, mid_y, HTLEFT, IDC_SIZEWE),
+                (rect.right - margin - 1, mid_y, HTRIGHT, IDC_SIZEWE),
+                (mid_x, rect.top + margin, HTTOP, IDC_SIZENS),
+                (rect.left + margin, rect.top + margin, HTTOPLEFT, IDC_SIZENWSE),
+                (rect.right - margin - 1, rect.top + margin, HTTOPRIGHT, IDC_SIZENESW),
+                (mid_x, rect.bottom - margin - 1, HTBOTTOM, IDC_SIZENS),
+                (rect.left + margin, rect.bottom - margin - 1, HTBOTTOMLEFT, IDC_SIZENESW),
+                (rect.right - margin - 1, rect.bottom - margin - 1, HTBOTTOMRIGHT, IDC_SIZENWSE),
             ];
             for (x, y, expected_hit, expected_cursor) in edges {
                 let hit = SendMessageW(hwnd, WM_NCHITTEST, 0, packed(x, y));
@@ -3369,23 +3838,458 @@ mod tests {
             let initial_w = rect.right - rect.left;
             let initial_h = rect.bottom - rect.top;
             SetTimer(hwnd, 100, 15, Some(grow_timer));
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT as usize, 0);
+            SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                HTBOTTOMRIGHT as usize,
+                packed(rect.right - 1, rect.bottom - 1),
+            );
             let grown = window_rect(hwnd);
             assert!(grown.right - grown.left > initial_w);
             assert!(grown.bottom - grown.top > initial_h);
 
             SetTimer(hwnd, 101, 15, Some(shrink_timer));
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT as usize, 0);
+            SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                HTBOTTOMRIGHT as usize,
+                packed(grown.right - 1, grown.bottom - 1),
+            );
             let shrunk = window_rect(hwnd);
-            let dpi = with_note(hwnd, |note| {
-                assert_eq!(note.state.w, shrunk.right - shrunk.left);
-                assert_eq!(note.state.h, shrunk.bottom - shrunk.top);
-                note.dpi
+            with_note(hwnd, |note| {
+                assert_eq!(note.state.w, (shrunk.right - shrunk.left) - margin * 2);
+                assert_eq!(note.state.h, (shrunk.bottom - shrunk.top) - margin * 2);
+                assert_eq!(note.state.w, scale(150, dpi));
+                assert_eq!(note.state.h, scale(100, dpi));
             })
             .unwrap();
-            assert_eq!(shrunk.right - shrunk.left, scale(150, dpi));
-            assert_eq!(shrunk.bottom - shrunk.top, scale(100, dpi));
+            assert_eq!(shrunk.right - shrunk.left, scale(150, dpi) + margin * 2);
+            assert_eq!(shrunk.bottom - shrunk.top, scale(100, dpi) + margin * 2);
 
+            DestroyWindow(hwnd);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dwm_transparency_bounds_persistence_and_hit_testing() {
+        let dir = std::env::temp_dir().join(format!("tackmd-outer-margin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let saved_state = State {
+            x: 0,
+            y: 0,
+            w: 300,
+            h: 240,
+            mode: Mode::Normal,
+            visible: true,
+            pinned: false,
+            color: storage::DEFAULT_CUSTOM_COLOR,
+            opacity: 100,
+        };
+        let note_path = dir.join("Note.md");
+        fs::write(&note_path, storage::update_frontmatter("Body", saved_state)).unwrap();
+
+        let _ = registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS);
+        let mut app = App {
+            controller: null_mut(),
+            store: Store::temporary(dir.clone()),
+            manager: null_mut(),
+            notes: BTreeMap::new(),
+            watcher: None,
+            taskbar_created: 0,
+            state_dirty: false,
+            benchmark: None,
+            exit_pending: false,
+            foreground_hook: null_mut(),
+            desktop_focused: false,
+        };
+        let rel = Path::new("Note.md");
+        app.show_note(rel, false).unwrap();
+        let hwnd = *app.notes.get(rel).unwrap();
+
+        let (dpi, margin, title_h) =
+            with_note(hwnd, |note| (note.dpi, note.outer_margin(), note.title_height())).unwrap();
+        assert_eq!(margin, scale(8, dpi));
+
+        // 1. DWM attributes set on WM_CREATE and re-applied on WM_DWMCOMPOSITIONCHANGED.
+        unsafe {
+            for trigger in [false, true] {
+                if trigger {
+                    SendMessageW(hwnd, WM_DWMCOMPOSITIONCHANGED, 0, 0);
+                }
+                let mut corner: DWM_WINDOW_CORNER_PREFERENCE = 0;
+                if DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    (&mut corner as *mut DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                    std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                ) >= 0
+                {
+                    assert_eq!(corner, DWMWCP_DONOTROUND);
+                }
+                let mut border: u32 = 0;
+                if DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR as u32,
+                    (&mut border as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                ) >= 0
+                {
+                    assert_eq!(border, DWMWA_COLOR_NONE);
+                }
+            }
+        }
+
+        // 2. Expanded HWND bounds and MINMAXINFO, while saved visual state is unshifted.
+        let rect = window_rect(hwnd);
+        assert_eq!(rect.left, -margin);
+        assert_eq!(rect.top, -margin);
+        assert_eq!(rect.right, 300 + margin);
+        assert_eq!(rect.bottom, 240 + margin);
+        with_note(hwnd, |note| {
+            assert_eq!(note.state.x, 0);
+            assert_eq!(note.state.y, 0);
+            assert_eq!(note.state.w, 300);
+            assert_eq!(note.state.h, 240);
+            assert!(!note.state_dirty);
+        })
+        .unwrap();
+
+        let mut minmax = MINMAXINFO::default();
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut minmax as *mut MINMAXINFO) as LPARAM,
+            );
+        }
+        assert_eq!(minmax.ptMinTrackSize.x, scale(150, dpi) + margin * 2);
+        assert_eq!(minmax.ptMinTrackSize.y, scale(100, dpi) + margin * 2);
+
+        // 3. WM_NCHITTEST interior titlebar, buttons, content, and 1-DIP inner edge vs interior.
+        let inner_edge = scale(1, dpi);
+        let title_drag_x = rect.left + margin + scale(45, dpi);
+        let title_drag_y = rect.top + margin + inner_edge;
+        assert_eq!(
+            unsafe { SendMessageW(hwnd, WM_NCHITTEST, 0, packed(title_drag_x, title_drag_y)) },
+            HTCAPTION as LRESULT
+        );
+        // Right above inner edge (inside 1-DIP inner border) is HTTOP.
+        assert_eq!(
+            unsafe { SendMessageW(hwnd, WM_NCHITTEST, 0, packed(title_drag_x, rect.top + margin)) },
+            HTTOP as LRESULT
+        );
+        // Plus button in titlebar is HTCLIENT.
+        assert_eq!(
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    0,
+                    packed(rect.left + margin + scale(15, dpi), rect.top + margin + scale(15, dpi)),
+                )
+            },
+            HTCLIENT as LRESULT
+        );
+        // Close button interior is HTCLIENT, while its 1-DIP right edge is HTRIGHT.
+        assert_eq!(
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    0,
+                    packed(rect.right - margin - scale(10, dpi), rect.top + margin + scale(15, dpi)),
+                )
+            },
+            HTCLIENT as LRESULT
+        );
+        assert_eq!(
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    0,
+                    packed(rect.right - margin - 1, rect.top + margin + scale(15, dpi)),
+                )
+            },
+            HTRIGHT as LRESULT
+        );
+        // Content interior is HTCLIENT.
+        assert_eq!(
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    0,
+                    packed(rect.left + margin + scale(20, dpi), rect.top + margin + title_h + 10),
+                )
+            },
+            HTCLIENT as LRESULT
+        );
+
+        // 4. Keyboard context menu fallback is offset by outer margin.
+        let menu_pos = context_menu_origin(hwnd, packed(-1, -1));
+        assert_eq!(menu_pos, (scale(12, dpi), title_h));
+
+        // 5. Moving/resizing saves only the inner visual UI rectangle, and DPI change scales the 8-DIP margin.
+        let dpi_144 = 144u32;
+        let margin_144 = scale(8, dpi_144);
+        assert_eq!(margin_144, 12);
+        let scaled_rect = RECT {
+            left: 100 - margin_144,
+            top: 120 - margin_144,
+            right: 100 + 450 + margin_144,
+            bottom: 120 + 360 + margin_144,
+        };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                (dpi_144 as usize) | ((dpi_144 as usize) << 16),
+                (&scaled_rect as *const RECT) as LPARAM,
+            );
+        }
+        let mut minmax_144 = MINMAXINFO::default();
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut minmax_144 as *mut MINMAXINFO) as LPARAM,
+            );
+        }
+        assert_eq!(
+            minmax_144.ptMinTrackSize.x,
+            scale(150, dpi_144) + margin_144 * 2
+        );
+        assert_eq!(
+            minmax_144.ptMinTrackSize.y,
+            scale(100, dpi_144) + margin_144 * 2
+        );
+        assert_eq!(
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    0,
+                    packed(scaled_rect.left + margin_144 + scale(1, dpi_144) - 1, 200),
+                )
+            },
+            HTLEFT as LRESULT
+        );
+        assert_eq!(
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    0,
+                    packed(scaled_rect.left + margin_144 + scale(1, dpi_144), 200),
+                )
+            },
+            HTCLIENT as LRESULT
+        );
+
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                50 - margin_144,
+                60 - margin_144,
+                340 + margin_144 * 2,
+                260 + margin_144 * 2,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        app.hide_note(rel, true).unwrap();
+        let persisted = storage::state_from_text(&fs::read_to_string(&note_path).unwrap()).unwrap();
+        assert_eq!(persisted.x, 50);
+        assert_eq!(persisted.y, 60);
+        assert_eq!(persisted.w, 340);
+        assert_eq!(persisted.h, 260);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn banded_dib_premultiplied_alpha_opacity_and_translucent_caret() {
+        let dir = std::env::temp_dir().join(format!("tackmd-alpha-paint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Large visual size (900x700) exceeds 600 KiB so multi-strip banding is exercised.
+        let saved_state = State {
+            x: 40,
+            y: 40,
+            w: 900,
+            h: 700,
+            mode: Mode::Normal,
+            visible: true,
+            pinned: false,
+            color: rgb(255, 246, 194),
+            opacity: 100,
+        };
+        fs::write(
+            dir.join("Note.md"),
+            storage::update_frontmatter("Hello world", saved_state),
+        )
+        .unwrap();
+
+        let _ = registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS);
+        let mut app = App {
+            controller: null_mut(),
+            store: Store::temporary(dir.clone()),
+            manager: null_mut(),
+            notes: BTreeMap::new(),
+            watcher: None,
+            taskbar_created: 0,
+            state_dirty: false,
+            benchmark: None,
+            exit_pending: false,
+            foreground_hook: null_mut(),
+            desktop_focused: false,
+        };
+        let rel = Path::new("Note.md");
+        app.show_note(rel, false).unwrap();
+        let hwnd = *app.notes.get(rel).unwrap();
+
+        let full = client_rect(hwnd);
+        let (w, h) = (full.right, full.bottom);
+        assert!(i64::from(w) * i64::from(h) * 4 > i64::from(MAX_SCRATCH_BYTES));
+        let (margin, title_h) = with_note(hwnd, |note| (note.outer_margin(), note.title_height())).unwrap();
+
+        // Create a 32-bit top-down BI_RGB target DIB to capture exact per-pixel BGRA output.
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let target_dc = unsafe { CreateCompatibleDC(null_mut()) };
+        let target_bmp = unsafe {
+            CreateDIBSection(target_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
+        };
+        assert!(!target_bmp.is_null() && !bits.is_null());
+        let old = unsafe { SelectObject(target_dc, target_bmp) };
+        let pixel_at = |x: i32, y: i32| -> u32 {
+            unsafe {
+                GdiFlush();
+                *bits.cast::<u32>().add((y * w + x) as usize)
+            }
+        };
+
+        // 1. Paint at 100% opacity while focused: outer ring is 0x00000000, inner has A=0xFF.
+        unsafe {
+            SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+        }
+        with_note(hwnd, |note| {
+            assert!(note.has_caret);
+            assert!(note.caret_bitmap.is_null());
+            paint_to_dc(hwnd, note, target_dc, full);
+        })
+        .unwrap();
+
+        for &(x, y) in &[
+            (0, 0),
+            (margin - 1, margin - 1),
+            (w - 1, 0),
+            (0, h - 1),
+            (w - 1, h - 1),
+            (w / 2, margin - 1),
+            (w / 2, h - margin),
+        ] {
+            assert_eq!(pixel_at(x, y), 0x0000_0000, "outer pixel ({x}, {y}) must be transparent");
+        }
+        // Bottom band pixel inside inner paper rect (proves banding worked without alpha-zeroing fallback).
+        let paper = rgb(255, 246, 194);
+        let expected_paper_100 = 0xff00_0000
+            | ((paper >> 16) & 0xff)
+            | (paper & 0xff00)
+            | ((paper & 0xff) << 16);
+        assert_eq!(pixel_at(w / 2, h - margin - 2), expected_paper_100);
+        // Titlebar pixel inside inner rect.
+        let title_px = pixel_at(w / 2, margin + 2);
+        assert_eq!(title_px >> 24, 0xff);
+
+        // 2. Switch to 50% opacity: NO WS_EX_LAYERED, blank 1bpp system caret, premultiplied pixels & caret.
+        set_note_opacity(hwnd, 50, true);
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_eq!(ex_style & WS_EX_LAYERED, 0);
+
+        let caret_pos = with_note(hwnd, |note| {
+            assert!(note.has_caret);
+            assert!(!note.caret_bitmap.is_null());
+            let mut bm = BITMAP::default();
+            unsafe {
+                assert_ne!(
+                    GetObjectW(
+                        note.caret_bitmap,
+                        std::mem::size_of::<BITMAP>() as i32,
+                        (&mut bm as *mut BITMAP).cast()
+                    ),
+                    0
+                );
+            }
+            assert_eq!(bm.bmBitsPixel, 1);
+            paint_to_dc(hwnd, note, target_dc, full);
+            note.caret_rect.unwrap()
+        })
+        .unwrap();
+
+        let alpha50 = (50u32 * 255 + 50) / 100;
+        assert_eq!(pixel_at(0, 0), 0x0000_0000);
+        let paper_50 = pixel_at(w / 2, h - margin - 2);
+        assert_eq!(paper_50 >> 24, alpha50);
+        // Premultiplied channel <= alpha50.
+        assert!((paper_50 & 0xff) <= alpha50);
+        assert!(((paper_50 >> 8) & 0xff) <= alpha50);
+        assert!(((paper_50 >> 16) & 0xff) <= alpha50);
+
+        // Premultiplied caret pixel at caret_rect matches premultiplied palette.text.
+        assert!(caret_pos.left >= margin);
+        assert!(caret_pos.top >= margin + title_h);
+        let text_color = Palette::custom(paper).text;
+        let expected_caret = (((((text_color >> 16) & 0xff) * alpha50) + 127) / 255)
+            | (((((text_color >> 8) & 0xff) * alpha50) + 127) / 255) << 8
+            | ((((text_color & 0xff) * alpha50 + 127) / 255) << 16)
+            | (alpha50 << 24);
+        assert_eq!(pixel_at(caret_pos.left, caret_pos.top + 2), expected_caret);
+
+        // 3. System caret position is offset by the margin inset, and CARET_TIMER toggles the drawn caret.
+        let mut sys_caret = POINT::default();
+        unsafe {
+            assert_ne!(GetCaretPos(&mut sys_caret), 0);
+            assert_eq!(sys_caret.x, caret_pos.left);
+            assert_eq!(sys_caret.y, caret_pos.top);
+            SendMessageW(hwnd, WM_TIMER, CARET_TIMER, 0);
+        }
+        with_note(hwnd, |note| {
+            assert!(!note.caret_visible);
+            paint_to_dc(hwnd, note, target_dc, full);
+        })
+        .unwrap();
+        let expected_paper_50 = ((((paper >> 16) & 0xff) * alpha50 + 127) / 255)
+            | (((((paper >> 8) & 0xff) * alpha50 + 127) / 255) << 8)
+            | ((((paper & 0xff) * alpha50 + 127) / 255) << 16)
+            | (alpha50 << 24);
+        assert_eq!(
+            pixel_at(caret_pos.left, caret_pos.top + 2),
+            expected_paper_50
+        );
+
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+            SelectObject(target_dc, old);
+            DeleteObject(target_bmp);
+            DeleteDC(target_dc);
             DestroyWindow(hwnd);
         }
         let _ = fs::remove_dir_all(&dir);
