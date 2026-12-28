@@ -342,27 +342,31 @@ impl Editor {
         if range.is_empty() {
             return;
         }
-        let text = wide(self.text[range].replace('\n', "\r\n"));
-        unsafe {
-            if OpenClipboard(hwnd) == 0 {
-                return;
-            }
-            let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
-            if !memory.is_null() {
-                let dest = GlobalLock(memory).cast::<u16>();
-                if !dest.is_null() {
-                    std::ptr::copy_nonoverlapping(text.as_ptr(), dest, text.len());
-                    GlobalUnlock(memory);
-                    EmptyClipboard();
-                    if SetClipboardData(13, memory).is_null() {
-                        GlobalFree(memory);
-                    }
-                } else {
+        set_clipboard_text(hwnd, &self.text[range].replace('\n', "\r\n"));
+    }
+}
+
+pub fn set_clipboard_text(hwnd: HWND, text: &str) {
+    let text = wide(text);
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return;
+        }
+        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+        if !memory.is_null() {
+            let dest = GlobalLock(memory).cast::<u16>();
+            if !dest.is_null() {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), dest, text.len());
+                GlobalUnlock(memory);
+                EmptyClipboard();
+                if SetClipboardData(13, memory).is_null() {
                     GlobalFree(memory);
                 }
+            } else {
+                GlobalFree(memory);
             }
-            CloseClipboard();
         }
+        CloseClipboard();
     }
 }
 

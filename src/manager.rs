@@ -2433,15 +2433,12 @@ fn selected_paths(hwnd: HWND) -> Vec<PathBuf> {
 }
 
 fn create_new_note(hwnd: HWND) {
-    let Some((title, _)) = form(hwnd, "New note", "Name", "", None) else {
-        return;
-    };
     let inherited = with_manager(hwnd, |state| match &state.active_tag {
         TagFilter::Tag(tag) => Some(tag.clone()),
         _ => None,
     })
     .flatten();
-    let result = with_app(|app| app.new_note(Some(&title), inherited.as_slice()))
+    let result = with_app(|app| app.new_note(None, inherited.as_slice()))
         .unwrap_or_else(|| Err(last_error()));
     match result {
         Ok(path) => refresh(hwnd, Some(path)),

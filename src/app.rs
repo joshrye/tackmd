@@ -243,10 +243,99 @@ impl Drop for Scratch {
     }
 }
 
+struct TitleEdit {
+    text: String,
+    cursor: usize,
+    anchor: usize,
+    scroll: i32,
+    dragging: bool,
+    high_surrogate: u16,
+}
+
+impl TitleEdit {
+    fn new(title: &str) -> Self {
+        Self {
+            text: title.to_owned(),
+            cursor: title.len(),
+            anchor: 0,
+            scroll: 0,
+            dragging: false,
+            high_surrogate: 0,
+        }
+    }
+    fn selection(&self) -> std::ops::Range<usize> {
+        self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
+    }
+    fn select(&mut self, position: usize, extend: bool) {
+        self.cursor = position.min(self.text.len());
+        while !self.text.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+        if !extend {
+            self.anchor = self.cursor;
+        }
+    }
+    fn character(&self, from: usize, forward: bool) -> usize {
+        if forward {
+            from + self.text[from..].chars().next().map_or(0, char::len_utf8)
+        } else {
+            from - self.text[..from]
+                .chars()
+                .next_back()
+                .map_or(0, char::len_utf8)
+        }
+    }
+    fn word(&self, from: usize, forward: bool) -> usize {
+        let mut end = from;
+        let space = |offset: usize| {
+            self.text[offset..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        };
+        if forward {
+            while end < self.text.len() && !space(end) {
+                end = self.character(end, true);
+            }
+            while end < self.text.len() && space(end) {
+                end = self.character(end, true);
+            }
+        } else {
+            while end > 0 && space(self.character(end, false)) {
+                end = self.character(end, false);
+            }
+            while end > 0 && !space(self.character(end, false)) {
+                end = self.character(end, false);
+            }
+        }
+        end
+    }
+    fn replace(&mut self, range: std::ops::Range<usize>, inserted: &str) -> bool {
+        let clean: String = inserted.chars().filter(|c| !c.is_control()).collect();
+        if range.is_empty() && clean.is_empty() {
+            return false;
+        }
+        self.text.replace_range(range.clone(), &clean);
+        self.select(range.start + clean.len(), false);
+        true
+    }
+    fn insert(&mut self, inserted: &str) -> bool {
+        let range = self.selection();
+        self.replace(range, inserted)
+    }
+    fn copy(&self, hwnd: HWND) {
+        let range = self.selection();
+        if !range.is_empty() {
+            editor::set_clipboard_text(hwnd, &self.text[range]);
+        }
+    }
+}
+
 struct Note {
     controller: HWND,
     path: PathBuf,
     title: String,
+    title_edit: Option<TitleEdit>,
     state: State,
     editor: Editor,
     dpi: u32,
@@ -311,6 +400,31 @@ impl Note {
             top: margin + scale(5, self.dpi),
             right: margin + scale(29, self.dpi),
             bottom: margin + self.title_height(),
+        }
+    }
+    fn title_rect(&self, hwnd: HWND) -> RECT {
+        let inner = self.inner_rect(hwnd);
+        RECT {
+            bottom: inner.top + self.title_height(),
+            ..inner
+        }
+    }
+    fn title_label_rect(&self, title_rect: RECT) -> RECT {
+        let new_note = self.new_note_button();
+        RECT {
+            left: new_note.right + scale(5, self.dpi),
+            right: title_rect.right - scale(98, self.dpi),
+            ..title_rect
+        }
+    }
+    fn title_edit_box_rect(&self, title_rect: RECT) -> RECT {
+        let label = self.title_label_rect(title_rect);
+        let pad_y = scale(4, self.dpi);
+        RECT {
+            left: label.left - scale(3, self.dpi),
+            top: label.top + pad_y,
+            right: label.right + scale(3, self.dpi),
+            bottom: label.bottom - pad_y,
         }
     }
     fn disk_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
@@ -806,6 +920,7 @@ impl App {
             controller: self.controller,
             path,
             title,
+            title_edit: None,
             state,
             editor,
             dpi,
@@ -2104,6 +2219,9 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             });
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
+            if msg == WM_KILLFOCUS {
+                commit_title_edit(hwnd, false);
+            }
             with_note(hwnd, |note| {
                 note.focused = msg == WM_SETFOCUS;
                 if note.focused {
@@ -2114,6 +2232,9 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     note.caret_rect = None;
                     destroy_caret(hwnd, note);
                     note.editor.high_surrogate = 0;
+                    if let Some(edit) = &mut note.title_edit {
+                        edit.high_surrogate = 0;
+                    }
                 }
                 unsafe {
                     InvalidateRect(hwnd, null(), 0);
@@ -2122,6 +2243,14 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 0;
         }
         WM_KEYDOWN => {
+            if let Some(action) = title_edit_key(hwnd, wp as u16) {
+                match action {
+                    TitleKeyAction::Handled => (),
+                    TitleKeyAction::Commit => commit_title_edit(hwnd, true),
+                    TitleKeyAction::Cancel => cancel_title_edit(hwnd),
+                }
+                return 0;
+            }
             let mut handled = false;
             let mut command = 0;
             with_note(hwnd, |note| {
@@ -2219,8 +2348,30 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_CHAR => {
             with_note(hwnd, |note| {
-                note.image_click = None;
                 let value = wp as u16;
+                if let Some(edit) = &mut note.title_edit {
+                    if (0xd800..=0xdbff).contains(&value) {
+                        edit.high_surrogate = value;
+                        return;
+                    }
+                    let high = std::mem::take(&mut edit.high_surrogate);
+                    let character = if (0xdc00..=0xdfff).contains(&value) && high != 0 {
+                        char::from_u32(
+                            0x10000
+                                + ((u32::from(high) - 0xd800) << 10)
+                                + u32::from(value)
+                                - 0xdc00,
+                        )
+                    } else {
+                        char::from_u32(u32::from(value))
+                    };
+                    if let Some(character) = character.filter(|value| !value.is_control()) {
+                        edit.insert(character.encode_utf8(&mut [0; 4]));
+                        refresh_title_edit(hwnd, note);
+                    }
+                    return;
+                }
+                note.image_click = None;
                 if (0xd800..=0xdbff).contains(&value) {
                     note.editor.high_surrogate = value;
                     return;
@@ -2241,11 +2392,56 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 0;
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            click(hwnd, lp, msg == WM_LBUTTONDBLCLK);
+            let (x, y) = point(lp);
+            let double = msg == WM_LBUTTONDBLCLK;
+            let in_title_edit = with_note(hwnd, |note| {
+                note.title_edit.is_some()
+                    && unsafe { PtInRect(&note.title_edit_box_rect(note.title_rect(hwnd)), POINT { x, y }) != 0 }
+            })
+            .unwrap_or(false);
+            if in_title_edit {
+                with_note(hwnd, |note| {
+                    if let Some(pos) = title_hit(hwnd, note, x)
+                        && let Some(edit) = &mut note.title_edit
+                    {
+                        if double {
+                            let left = edit.word(edit.character(pos, true), false);
+                            let right = edit.word(pos, true);
+                            edit.select(left, false);
+                            edit.select(right, true);
+                        } else {
+                            edit.select(pos, down(VK_SHIFT));
+                            edit.dragging = true;
+                        }
+                    }
+                    refresh_title_edit(hwnd, note);
+                });
+                unsafe {
+                    SetFocus(hwnd);
+                    if !double {
+                        SetCapture(hwnd);
+                    }
+                }
+                return 0;
+            }
+            if with_note(hwnd, |note| note.title_edit.is_some()).unwrap_or(false) {
+                commit_title_edit(hwnd, false);
+            }
+            click(hwnd, lp, double);
             return 0;
         }
         WM_MOUSEMOVE => {
             with_note(hwnd, |note| {
+                if note.title_edit.as_ref().is_some_and(|edit| edit.dragging) {
+                    let (x, _) = point(lp);
+                    if let Some(pos) = title_hit(hwnd, note, x)
+                        && let Some(edit) = &mut note.title_edit
+                    {
+                        edit.select(pos, true);
+                    }
+                    refresh_title_edit(hwnd, note);
+                    return;
+                }
                 if !note.editor.dragging {
                     return;
                 }
@@ -2263,7 +2459,12 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             });
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            with_note(hwnd, |note| note.editor.dragging = false);
+            with_note(hwnd, |note| {
+                note.editor.dragging = false;
+                if let Some(edit) = &mut note.title_edit {
+                    edit.dragging = false;
+                }
+            });
             unsafe {
                 if msg == WM_LBUTTONUP && GetCapture() == hwnd {
                     ReleaseCapture();
@@ -2283,6 +2484,9 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 0;
         }
         WM_CONTEXTMENU | CONTEXT => {
+            if with_note(hwnd, |note| note.title_edit.is_some()).unwrap_or(false) {
+                commit_title_edit(hwnd, false);
+            }
             with_note(hwnd, |note| note.image_click = None);
             let (x, y) = context_menu_origin(hwnd, lp);
             let pin_only = msg == CONTEXT && wp == 1;
@@ -2300,6 +2504,12 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                     if unsafe { PtInRect(&note.new_note_button(), cursor) } != 0 {
                         IDC_HAND
+                    } else if note.title_edit.is_some()
+                        && unsafe {
+                            PtInRect(&note.title_edit_box_rect(note.title_rect(hwnd)), cursor) != 0
+                        }
+                    {
+                        IDC_IBEAM
                     } else if cursor.y < note.inner_rect(hwnd).top + note.title_height() {
                         IDC_ARROW
                     } else {
@@ -2316,7 +2526,45 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return 1;
             }
         }
+        WM_NCLBUTTONDBLCLK => {
+            if wp as u32 == HTCAPTION {
+                let (x, y) = point(lp);
+                let mut pt = POINT { x, y };
+                unsafe {
+                    ScreenToClient(hwnd, &mut pt);
+                }
+                let on_title = with_note(hwnd, |note| {
+                    let title_rect = note.title_rect(hwnd);
+                    unsafe { PtInRect(&note.title_label_rect(title_rect), pt) != 0 }
+                })
+                .unwrap_or(false);
+                if on_title {
+                    // Focus before entering inline edit so any activation focus bounce
+                    // (WM_SETFOCUS -> WM_KILLFOCUS -> WM_SETFOCUS) cannot immediately commit it.
+                    if with_note(hwnd, |note| !note.focused).unwrap_or(false) {
+                        unsafe {
+                            SetFocus(hwnd);
+                        }
+                    }
+                    with_note(hwnd, |note| {
+                        note.image_click = None;
+                        note.editor.dragging = false;
+                        note.title_edit = Some(TitleEdit::new(&note.title));
+                        if note.focused {
+                            focus_caret(hwnd, note);
+                        }
+                        unsafe {
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    });
+                }
+                return 0;
+            }
+        }
         WM_NCLBUTTONDOWN => {
+            if with_note(hwnd, |note| note.title_edit.is_some()).unwrap_or(false) {
+                commit_title_edit(hwnd, false);
+            }
             if let Some((edge, icon)) = resize_edge(wp as u32) {
                 if unsafe { IsZoomed(hwnd) == 0 } {
                     unsafe {
@@ -2418,10 +2666,16 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     note.caret_visible = !note.caret_visible;
                     if let Some(mut rc) = note.caret_rect {
                         let inner = note.inner_rect(hwnd);
+                        let content_top = inner.top + note.title_height();
                         rc.left = (rc.left - 2).max(inner.left);
                         rc.right = (rc.right + 2).min(inner.right);
-                        rc.top = rc.top.max(inner.top + note.title_height());
-                        rc.bottom = rc.bottom.min(inner.bottom);
+                        if note.title_edit.is_some() {
+                            rc.top = rc.top.max(inner.top);
+                            rc.bottom = rc.bottom.min(content_top);
+                        } else {
+                            rc.top = rc.top.max(content_top);
+                            rc.bottom = rc.bottom.min(inner.bottom);
+                        }
                         if rc.left < rc.right && rc.top < rc.bottom {
                             unsafe {
                                 InvalidateRect(hwnd, &rc, 0);
@@ -2441,6 +2695,9 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 0;
         }
         WM_CLOSE => {
+            if with_note(hwnd, |note| note.title_edit.is_some()).unwrap_or(false) {
+                commit_title_edit(hwnd, false);
+            }
             with_note(hwnd, |note| unsafe {
                 PostMessageW(note.controller, CLOSE_NOTE, hwnd as usize, 0);
             });
@@ -2516,14 +2773,316 @@ fn hit_chrome(hwnd: HWND, note: &Note, lp: LPARAM) -> u32 {
         }
     }
     let inner = note.inner_rect(hwnd);
-    if pt.y < inner.top + note.title_height()
+    let title_rect = RECT {
+        bottom: inner.top + note.title_height(),
+        ..inner
+    };
+    if pt.y < title_rect.bottom
         && pt.x < inner.right - scale(94, note.dpi)
         && unsafe { PtInRect(&note.new_note_button(), pt) } == 0
+        && !(note.title_edit.is_some()
+            && unsafe { PtInRect(&note.title_edit_box_rect(title_rect), pt) } != 0)
     {
         HTCAPTION
     } else {
         HTCLIENT
     }
+}
+
+enum TitleKeyAction {
+    Handled,
+    Commit,
+    Cancel,
+}
+
+struct TitleMetrics {
+    scroll: i32,
+    total_width: i32,
+    caret_rect: RECT,
+}
+
+fn measure_text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    unsafe {
+        let prev = SelectObject(dc, font);
+        GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+        SelectObject(dc, prev);
+    }
+    size.cx
+}
+
+fn title_edit_metrics(dc: HDC, font: HFONT, edit: &TitleEdit, label_rect: RECT, box_rect: RECT, dpi: u32) -> TitleMetrics {
+    let total_width = measure_text_width(dc, font, &edit.text);
+    let cursor_x = measure_text_width(dc, font, &edit.text[..edit.cursor]);
+    let caret_w = scale(1, dpi).max(1);
+    let view_w = (label_rect.right - label_rect.left - caret_w).max(1);
+    let mut scroll = edit.scroll;
+    if cursor_x < scroll {
+        scroll = cursor_x;
+    }
+    if cursor_x > scroll + view_w {
+        scroll = cursor_x - view_w;
+    }
+    scroll = scroll.clamp(0, (total_width - view_w).max(0));
+    let mut tm = TEXTMETRICW::default();
+    unsafe {
+        let prev = SelectObject(dc, font);
+        GetTextMetricsW(dc, &mut tm);
+        SelectObject(dc, prev);
+    }
+    let box_h = (box_rect.bottom - box_rect.top - 2).max(1);
+    let caret_h = if tm.tmHeight > 0 { tm.tmHeight } else { scale(16, dpi) }
+        .min(box_h)
+        .max(1);
+    let cy = label_rect.top + (label_rect.bottom - label_rect.top - caret_h) / 2;
+    let cx = (label_rect.left - scroll + cursor_x)
+        .clamp(label_rect.left, label_rect.right.max(label_rect.left));
+    TitleMetrics {
+        scroll,
+        total_width,
+        caret_rect: RECT {
+            left: cx,
+            top: cy,
+            right: cx + caret_w,
+            bottom: cy + caret_h,
+        },
+    }
+}
+
+fn title_hit(hwnd: HWND, note: &Note, x: i32) -> Option<usize> {
+    let edit = note.title_edit.as_ref()?;
+    let title_rect = note.title_rect(hwnd);
+    let label_rect = note.title_label_rect(title_rect);
+    let target = (x - label_rect.left + edit.scroll).max(0);
+    if edit.text.is_empty() || target == 0 {
+        return Some(0);
+    }
+    GDI.with(|cell| {
+        let mut gdi = cell.try_borrow_mut().ok()?;
+        let dc = unsafe { GetDC(hwnd) };
+        if dc.is_null() {
+            return None;
+        }
+        let font = gdi.fonts.get(note.dpi, 0, 1);
+        let units: Vec<u16> = edit.text.encode_utf16().collect();
+        let mut extents = vec![0i32; units.len()];
+        let mut size = SIZE::default();
+        unsafe {
+            let prev = SelectObject(dc, font);
+            GetTextExtentExPointW(
+                dc,
+                units.as_ptr(),
+                units.len() as i32,
+                i32::MAX,
+                null_mut(),
+                extents.as_mut_ptr(),
+                &mut size,
+            );
+            SelectObject(dc, prev);
+            ReleaseDC(hwnd, dc);
+        }
+        let mut prev_w = 0i32;
+        let mut utf16_len = 0usize;
+        for (byte_idx, ch) in edit.text.char_indices() {
+            utf16_len += ch.len_utf16();
+            let next_w = extents[utf16_len - 1];
+            if target < prev_w + (next_w - prev_w) / 2 {
+                return Some(byte_idx);
+            }
+            prev_w = next_w;
+        }
+        Some(edit.text.len())
+    })
+}
+
+fn refresh_title_edit(hwnd: HWND, note: &mut Note) {
+    if note.focused && note.state.opacity < 100 {
+        note.caret_visible = true;
+        restart_caret_timer(hwnd);
+    }
+    let title_rect = note.title_rect(hwnd);
+    let label_rect = note.title_label_rect(title_rect);
+    let box_rect = note.title_edit_box_rect(title_rect);
+    let metrics = GDI.with(|cell| {
+        let mut gdi = cell.try_borrow_mut().ok()?;
+        let dc = unsafe { GetDC(hwnd) };
+        if dc.is_null() {
+            return None;
+        }
+        let font = gdi.fonts.get(note.dpi, 0, 1);
+        let edit = note.title_edit.as_ref()?;
+        let metrics = title_edit_metrics(dc, font, edit, label_rect, box_rect, note.dpi);
+        unsafe {
+            ReleaseDC(hwnd, dc);
+        }
+        Some(metrics)
+    });
+    if let Some(metrics) = metrics {
+        if let Some(edit) = &mut note.title_edit {
+            edit.scroll = metrics.scroll;
+        }
+        if note.focused {
+            note.caret_rect = Some(metrics.caret_rect);
+            unsafe {
+                SetCaretPos(metrics.caret_rect.left, metrics.caret_rect.top);
+            }
+        }
+    }
+    unsafe {
+        InvalidateRect(hwnd, &title_rect, 0);
+    }
+}
+
+fn title_edit_key(hwnd: HWND, key: u16) -> Option<TitleKeyAction> {
+    let mut action = TitleKeyAction::Handled;
+    let in_edit = with_note(hwnd, |note| {
+        let Some(edit) = &mut note.title_edit else {
+            return false;
+        };
+        let ctrl = down(VK_CONTROL);
+        let shift = down(VK_SHIFT);
+        match (key, ctrl) {
+            (VK_RETURN, false) => {
+                action = TitleKeyAction::Commit;
+                return true;
+            }
+            (VK_ESCAPE, false) => {
+                action = TitleKeyAction::Cancel;
+                return true;
+            }
+            (0x41, true) => {
+                edit.select(0, false);
+                edit.select(edit.text.len(), true);
+            }
+            (0x43, true) => edit.copy(hwnd),
+            (0x58, true) => {
+                edit.copy(hwnd);
+                edit.insert("");
+            }
+            (0x56, true) => {
+                if let Some(text) = editor::clipboard_text(hwnd) {
+                    edit.insert(&text);
+                }
+            }
+            (VK_LEFT | VK_RIGHT, _) => {
+                let forward = key == VK_RIGHT;
+                let selection = edit.selection();
+                let position = if !shift && !selection.is_empty() {
+                    if forward {
+                        selection.end
+                    } else {
+                        selection.start
+                    }
+                } else if ctrl {
+                    edit.word(edit.cursor, forward)
+                } else {
+                    edit.character(edit.cursor, forward)
+                };
+                edit.select(position, shift);
+            }
+            (VK_HOME | VK_END, _) => {
+                let position = if key == VK_END { edit.text.len() } else { 0 };
+                edit.select(position, shift);
+            }
+            (VK_BACK | VK_DELETE, _) => {
+                let mut range = edit.selection();
+                if range.is_empty() {
+                    let forward = key == VK_DELETE;
+                    let other = if ctrl {
+                        edit.word(edit.cursor, forward)
+                    } else {
+                        edit.character(edit.cursor, forward)
+                    };
+                    range = edit.cursor.min(other)..edit.cursor.max(other);
+                }
+                edit.replace(range, "");
+            }
+            _ => (),
+        }
+        refresh_title_edit(hwnd, note);
+        true
+    })
+    .unwrap_or(false);
+    in_edit.then_some(action)
+}
+
+fn cancel_title_edit(hwnd: HWND) {
+    with_note(hwnd, |note| {
+        if note.title_edit.take().is_some() {
+            if note.focused {
+                focus_caret(hwnd, note);
+            }
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+    });
+}
+
+fn commit_title_edit(hwnd: HWND, keep_on_error: bool) {
+    let Some(edit) = with_note(hwnd, |note| note.title_edit.take()).flatten() else {
+        return;
+    };
+    let raw = edit.text.trim();
+    let raw = raw.strip_suffix(".md").unwrap_or(raw);
+    let rename_err = if raw.is_empty() {
+        None
+    } else if let Ok(clean) = storage::name(raw) {
+        let new = PathBuf::from(format!("{clean}.md"));
+        let old = with_app(|app| {
+            app.notes
+                .iter()
+                .find(|&(_, &window)| window == hwnd)
+                .map(|(path, _)| path.clone())
+        })
+        .flatten();
+        if let Some(old) = old
+            && new != old
+        {
+            match with_app(|app| {
+                app.rename(&old, &new)?;
+                manager::refresh_soon(app.manager);
+                Ok::<_, io::Error>(())
+            }) {
+                Some(Err(err)) => Some(err),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(err) = rename_err {
+        error(hwnd, err);
+        if keep_on_error {
+            with_note(hwnd, |note| {
+                note.title_edit = Some(edit);
+                if note.focused {
+                    focus_caret(hwnd, note);
+                }
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            });
+            unsafe {
+                SetFocus(hwnd);
+            }
+            return;
+        }
+    }
+    with_note(hwnd, |note| {
+        if note.focused {
+            focus_caret(hwnd, note);
+        }
+        unsafe {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    });
 }
 
 fn paint_titlebar(
@@ -2534,6 +3093,7 @@ fn paint_titlebar(
     fonts: &mut Fonts,
     brushes: &mut Brushes,
     icons: &mut Icons,
+    title_caret: Option<RECT>,
 ) {
     brushes.fill(dc, title_rect, palette.title);
     let new_note = note.new_note_button();
@@ -2548,19 +3108,102 @@ fn paint_titlebar(
         note.dpi,
         palette.text,
     );
-    let label_rect = RECT {
-        left: new_note.right + scale(5, note.dpi),
-        right: title_rect.right - scale(98, note.dpi),
-        ..title_rect
-    };
-    draw_text(
-        dc,
-        fonts.get(note.dpi, 0, 1),
-        &note.title,
-        label_rect,
-        palette.text,
-        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-    );
+    let label_rect = note.title_label_rect(title_rect);
+    if let Some(edit) = &note.title_edit {
+        let box_rect = note.title_edit_box_rect(title_rect);
+        brushes.fill(dc, box_rect, palette.paper);
+        let border = mix_color(palette.paper, palette.text, 96);
+        brushes.fill(
+            dc,
+            RECT {
+                bottom: box_rect.top + 1,
+                ..box_rect
+            },
+            border,
+        );
+        brushes.fill(
+            dc,
+            RECT {
+                top: box_rect.bottom - 1,
+                ..box_rect
+            },
+            border,
+        );
+        brushes.fill(
+            dc,
+            RECT {
+                right: box_rect.left + 1,
+                ..box_rect
+            },
+            border,
+        );
+        brushes.fill(
+            dc,
+            RECT {
+                left: box_rect.right - 1,
+                ..box_rect
+            },
+            border,
+        );
+        let font = fonts.get(note.dpi, 0, 1);
+        let caret_w = scale(1, note.dpi).max(1);
+        let saved = unsafe { SaveDC(dc) };
+        unsafe {
+            IntersectClipRect(
+                dc,
+                label_rect.left,
+                box_rect.top + 1,
+                label_rect.right + caret_w,
+                box_rect.bottom - 1,
+            );
+        }
+        let metrics = title_edit_metrics(dc, font, edit, label_rect, box_rect, note.dpi);
+        let sel = edit.selection();
+        if !sel.is_empty() {
+            let x0 = label_rect.left - edit.scroll
+                + measure_text_width(dc, font, &edit.text[..sel.start]);
+            let x1 = label_rect.left - edit.scroll
+                + measure_text_width(dc, font, &edit.text[..sel.end]);
+            brushes.fill(
+                dc,
+                RECT {
+                    left: x0,
+                    top: metrics.caret_rect.top,
+                    right: x1.max(x0 + 1),
+                    bottom: metrics.caret_rect.bottom,
+                },
+                palette.selection,
+            );
+        }
+        let draw_rect = RECT {
+            left: label_rect.left - edit.scroll,
+            right: label_rect.left - edit.scroll + metrics.total_width + scale(8, note.dpi),
+            ..label_rect
+        };
+        draw_text(
+            dc,
+            font,
+            &edit.text,
+            draw_rect,
+            palette.text,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+        );
+        if let Some(caret) = title_caret {
+            brushes.fill(dc, caret, palette.text);
+        }
+        unsafe {
+            RestoreDC(dc, saved);
+        }
+    } else {
+        draw_text(
+            dc,
+            fonts.get(note.dpi, 0, 1),
+            &note.title,
+            label_rect,
+            palette.text,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+    }
     let color_rect = RECT {
         left: title_rect.right - scale(93, note.dpi),
         right: title_rect.right - scale(64, note.dpi),
@@ -2671,16 +3314,40 @@ fn paint_to_dc(hwnd: HWND, note: &mut Note, target: HDC, clip: RECT) {
         }
         let inner = note.inner_rect(hwnd);
         let content_top = inner.top + note.title_height();
+        let title_rect = RECT {
+            bottom: content_top,
+            ..inner
+        };
         let palette = Palette::custom(note.state.color);
         let alpha = note.alpha_byte();
         let view = (inner.bottom - content_top).max(0);
         let inner_w = (inner.right - inner.left).max(0);
+        let editor_focused = note.focused && note.title_edit.is_none();
 
         let clip_inner = intersect_rect(clip, inner);
         let has_content = clip_inner.top < clip_inner.bottom
             && clip_inner.bottom > content_top
             && clip_inner.left < clip_inner.right;
         let mut caret_rect = None;
+        let mut title_caret_rect = None;
+        let label_rect = note.title_label_rect(title_rect);
+        let box_rect = note.title_edit_box_rect(title_rect);
+        if let Some(edit) = &mut note.title_edit {
+            let font = fonts.get(note.dpi, 0, 1);
+            let metrics = title_edit_metrics(target, font, edit, label_rect, box_rect, note.dpi);
+            edit.scroll = metrics.scroll;
+            if note.focused {
+                note.caret_rect = Some(metrics.caret_rect);
+                unsafe {
+                    SetCaretPos(metrics.caret_rect.left, metrics.caret_rect.top);
+                }
+                if note.state.opacity < 100 && note.caret_visible {
+                    title_caret_rect = Some(metrics.caret_rect);
+                }
+            } else {
+                note.caret_rect = None;
+            }
+        }
         if has_content {
             let saved_target = unsafe { SaveDC(target) };
             layout.build(
@@ -2691,12 +3358,12 @@ fn paint_to_dc(hwnd: HWND, note: &mut Note, target: HDC, clip: RECT) {
                 LayoutParams {
                     dpi: note.dpi,
                     width: inner_w,
-                    focused: note.focused,
+                    focused: editor_focused,
                     file: &note.path,
                 },
             );
             note.editor.scroll = note.editor.scroll.min((layout.height - view).max(0));
-            if note.focused {
+            if editor_focused {
                 let caret = layout.caret(target, &note.editor, fonts, note.dpi);
                 position_caret(hwnd, note, caret);
                 let rect = caret_client_rect(note, inner, caret);
@@ -2704,7 +3371,7 @@ fn paint_to_dc(hwnd: HWND, note: &mut Note, target: HDC, clip: RECT) {
                 if note.state.opacity < 100 && note.caret_visible {
                     caret_rect = Some(rect);
                 }
-            } else {
+            } else if note.title_edit.is_none() {
                 note.caret_rect = None;
             }
             unsafe {
@@ -2748,14 +3415,12 @@ fn paint_to_dc(hwnd: HWND, note: &mut Note, target: HDC, clip: RECT) {
                         paint_titlebar(
                             dc,
                             note,
-                            RECT {
-                                bottom: content_top,
-                                ..inner
-                            },
+                            title_rect,
                             palette,
                             fonts,
                             brushes,
                             icons,
+                            title_caret_rect,
                         );
                     }
                     if strip_inner.bottom > content_top {
@@ -2785,7 +3450,7 @@ fn paint_to_dc(hwnd: HWND, note: &mut Note, target: HDC, clip: RECT) {
                                 left: inner.left,
                                 top: content_top,
                                 clip: strip_inner,
-                                focused: note.focused,
+                                focused: editor_focused,
                                 palette,
                                 hwnd,
                                 viewport,
@@ -2813,6 +3478,10 @@ fn paint_to_dc(hwnd: HWND, note: &mut Note, target: HDC, clip: RECT) {
 fn focus_caret(hwnd: HWND, note: &mut Note) {
     note.caret_visible = true;
     sync_caret(hwnd, note);
+    if note.title_edit.is_some() {
+        refresh_title_edit(hwnd, note);
+        return;
+    }
     if let Some(caret) = with_layout(hwnd, note, |gdi, dc, ed| {
         gdi.layout.caret(dc, ed, &mut gdi.fonts, note.dpi)
     }) {
@@ -4292,6 +4961,197 @@ mod tests {
             DeleteDC(target_dc);
             DestroyWindow(hwnd);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_title_rename_edits_commits_cancels_and_paints_premultiplied() {
+        let dir = std::env::temp_dir().join(format!("tackmd-inline-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("Note.md");
+        fs::write(&original, "Hello body").unwrap();
+
+        let _ = registration(NOTE_CLASS, Some(note_proc), CS_DBLCLKS);
+        let _ = registration(CONTROL_CLASS, Some(controller_proc), 0);
+        let controller = unsafe {
+            CreateWindowExW(
+                0,
+                CONTROL_CLASS,
+                w!("tackmd"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        let prev_app = APP.with(|cell| {
+            cell.replace(Some(App {
+                controller,
+                store: Store::temporary(dir.clone()),
+                manager: null_mut(),
+                notes: BTreeMap::new(),
+                watcher: None,
+                taskbar_created: 0,
+                state_dirty: false,
+                benchmark: None,
+                exit_pending: false,
+                foreground_hook: null_mut(),
+                desktop_focused: false,
+            }))
+        });
+        let hwnd = with_app(|app| {
+            app.show_note(Path::new("Note.md"), false).unwrap();
+            *app.notes.get(Path::new("Note.md")).unwrap()
+        })
+        .unwrap();
+
+        let (label, edit_box, title_rect) = with_note(hwnd, |note| {
+            let tr = note.title_rect(hwnd);
+            (note.title_label_rect(tr), note.title_edit_box_rect(tr), tr)
+        })
+        .unwrap();
+        let to_screen_lparam = |x: i32, y: i32| {
+            let mut pt = POINT { x, y };
+            unsafe {
+                ClientToScreen(hwnd, &mut pt);
+            }
+            packed(pt.x, pt.y)
+        };
+        let cx = (label.left + label.right) / 2;
+        let cy = (label.top + label.bottom) / 2;
+
+        // 1. Gaps and non-caption edges do not start inline rename.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDBLCLK,
+                HTCAPTION as usize,
+                to_screen_lparam(label.left - 1, cy),
+            );
+            SendMessageW(hwnd, WM_NCLBUTTONDBLCLK, HTTOP as usize, to_screen_lparam(cx, cy));
+        }
+        assert!(with_note(hwnd, |note| note.title_edit.is_none()).unwrap());
+
+        // 2. Double-clicking title label opens inline edit with all text selected.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDBLCLK,
+                HTCAPTION as usize,
+                to_screen_lparam(cx, cy),
+            );
+        }
+        with_note(hwnd, |note| {
+            let edit = note.title_edit.as_ref().unwrap();
+            assert_eq!(edit.text, "Note");
+            assert_eq!(edit.selection(), 0..4);
+        })
+        .unwrap();
+        let box_screen = to_screen_lparam((edit_box.left + edit_box.right) / 2, cy);
+        assert_eq!(
+            unsafe { SendMessageW(hwnd, WM_NCHITTEST, 0, box_screen) },
+            HTCLIENT as LRESULT
+        );
+
+        // 3. Typing replaces selection; Escape cancels without touching disk.
+        unsafe {
+            SendMessageW(hwnd, WM_CHAR, b'X' as usize, 0);
+            SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        }
+        assert!(with_note(hwnd, |note| note.title_edit.is_none()).unwrap());
+        assert_eq!(with_note(hwnd, |note| note.title.clone()).unwrap(), "Note");
+        assert!(original.exists());
+
+        // 4. Premultiplied alpha painting at 50% opacity keeps outer margin transparent
+        //    and CARET_TIMER blinks the inline title caret inside title_rect.
+        set_note_opacity(hwnd, 50, false);
+        unsafe {
+            SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+            SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDBLCLK,
+                HTCAPTION as usize,
+                to_screen_lparam(cx, cy),
+            );
+        }
+        let full = client_rect(hwnd);
+        let (w, h) = (full.right, full.bottom);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let target_dc = unsafe { CreateCompatibleDC(null_mut()) };
+        let target_bmp = unsafe {
+            CreateDIBSection(target_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
+        };
+        let old = unsafe { SelectObject(target_dc, target_bmp) };
+        let pixel_at = |x: i32, y: i32| -> u32 {
+            unsafe {
+                GdiFlush();
+                *bits.cast::<u32>().add((y * w + x) as usize)
+            }
+        };
+        let caret = with_note(hwnd, |note| {
+            paint_to_dc(hwnd, note, target_dc, full);
+            note.caret_rect.unwrap()
+        })
+        .unwrap();
+        assert!(caret.top >= title_rect.top && caret.bottom <= title_rect.bottom);
+        assert_eq!(pixel_at(0, 0), 0x0000_0000);
+        let alpha50 = (50u32 * 255 + 50) / 100;
+        let box_px = pixel_at(edit_box.left + 2, edit_box.top + 2);
+        assert_eq!(box_px >> 24, alpha50);
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, CARET_TIMER, 0);
+        }
+        assert!(!with_note(hwnd, |note| note.caret_visible).unwrap());
+        unsafe {
+            SelectObject(target_dc, old);
+            DeleteObject(target_bmp);
+            DeleteDC(target_dc);
+        }
+
+        // 5. Typing a new name and pressing Enter renames the file and updates note state.
+        for ch in "Renamed".bytes() {
+            unsafe {
+                SendMessageW(hwnd, WM_CHAR, ch as usize, 0);
+            }
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN as usize, 0);
+        }
+        assert!(with_note(hwnd, |note| note.title_edit.is_none()).unwrap());
+        assert_eq!(
+            with_note(hwnd, |note| note.title.clone()).unwrap(),
+            "Renamed"
+        );
+        assert!(!original.exists());
+        assert!(dir.join("Renamed.md").exists());
+
+        unsafe {
+            DestroyWindow(hwnd);
+            if !controller.is_null() {
+                DestroyWindow(controller);
+            }
+        }
+        APP.with(|cell| {
+            cell.replace(prev_app);
+        });
         let _ = fs::remove_dir_all(&dir);
     }
 }
