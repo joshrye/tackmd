@@ -53,6 +53,7 @@ const PROMPT: *const u16 = w!("tackmd.Prompt");
 const FORM_VISUALS_PROP: *const u16 = w!("tackmd.FormVisuals");
 const REFRESH: u32 = WM_APP + 20;
 const REFRESH_TIMER: usize = 20;
+const DRAG_SCROLL_TIMER: usize = 21;
 
 const FILTER: u16 = 101;
 const VALUE: u16 = 120;
@@ -540,6 +541,9 @@ struct Layout {
     cards: Vec<CardLayout>,
     card_placements: Vec<CardPlacement>,
     grid_cols: usize,
+    grid_pad_x: i32,
+    grid_card_w: i32,
+    grid_gap: i32,
     grid_content_h: i32,
     grid_scroll_track: RECT,
     grid_scroll_thumb: RECT,
@@ -782,6 +786,31 @@ fn centered_edit_bounds(box_rect: RECT, font: HFONT, dpi: u32) -> (i32, i32) {
     (top, edit_h)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragSelectMode {
+    Replace,
+    Add,
+    Toggle,
+}
+
+struct MarqueeDrag {
+    start_client_x: i32,
+    start_client_y: i32,
+    last_client_x: i32,
+    last_client_y: i32,
+    start_x: i32,
+    start_y: i32,
+    cur_x: i32,
+    cur_y: i32,
+    base_selected: BTreeSet<PathBuf>,
+    base_anchor: Option<usize>,
+    base_focus: Option<usize>,
+    mode: DragSelectMode,
+    origin_card: Option<usize>,
+    active: bool,
+    scroll_timer: bool,
+}
+
 struct Manager {
     root: PathBuf,
     notes: Vec<NoteEntry>,
@@ -802,6 +831,7 @@ struct Manager {
     pressed: Option<HitTarget>,
     tracking_mouse: bool,
     dragging_scroll: Option<(i32, i32)>,
+    drag_select: Option<MarqueeDrag>,
     layout: Layout,
     buffer: BackBuffer,
     fonts: ManagerFonts,
@@ -836,6 +866,7 @@ impl Default for Manager {
             pressed: None,
             tracking_mouse: false,
             dragging_scroll: None,
+            drag_select: None,
             layout: Layout::default(),
             buffer: BackBuffer::default(),
             fonts: ManagerFonts::default(),
@@ -1112,26 +1143,31 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     GetCursorPos(&mut pt);
                     ScreenToClient(hwnd, &mut pt);
                 }
-                let (hit, over_search_input) = with_manager(hwnd, |s| {
+                let (hit, over_search_input, drag_active) = with_manager(hwnd, |s| {
+                    let drag_active = s.drag_select.as_ref().is_some_and(|d| d.active);
                     let hit = hit_test(s, hwnd, pt.x, pt.y);
                     let over_search = hit.is_none()
                         && unsafe { PtInRect(&s.layout.search_box, pt) != 0 }
                         && pt.x >= s.layout.search_edit.left;
-                    (hit, over_search)
+                    (hit, over_search, drag_active)
                 })
-                .unwrap_or((None, false));
-                let cursor_id = match hit {
-                    Some(
-                        HitTarget::NewNoteBtn
-                        | HitTarget::NewTagBtn
-                        | HitTarget::SearchClear
-                        | HitTarget::SettingsBtn
-                        | HitTarget::SortBtn
-                        | HitTarget::TagRow(_)
-                        | HitTarget::CardPin(_),
-                    ) => IDC_HAND,
-                    None if over_search_input => IDC_IBEAM,
-                    _ => IDC_ARROW,
+                .unwrap_or((None, false, false));
+                let cursor_id = if drag_active {
+                    IDC_ARROW
+                } else {
+                    match hit {
+                        Some(
+                            HitTarget::NewNoteBtn
+                            | HitTarget::NewTagBtn
+                            | HitTarget::SearchClear
+                            | HitTarget::SettingsBtn
+                            | HitTarget::SortBtn
+                            | HitTarget::TagRow(_)
+                            | HitTarget::CardPin(_),
+                        ) => IDC_HAND,
+                        None if over_search_input => IDC_IBEAM,
+                        _ => IDC_ARROW,
+                    }
                 };
                 unsafe {
                     SetCursor(LoadCursorW(null_mut(), cursor_id));
@@ -1163,6 +1199,31 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_LBUTTONUP => {
             let (x, y) = point(lp);
             on_left_up(hwnd, x, y);
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            let changed = with_manager(hwnd, |s| {
+                let mut dirty = s.dragging_scroll.take().is_some();
+                if let Some(drag) = s.drag_select.take() {
+                    if drag.scroll_timer {
+                        unsafe {
+                            KillTimer(hwnd, DRAG_SCROLL_TIMER);
+                        }
+                    }
+                    dirty = true;
+                }
+                if s.pressed.take().is_some() {
+                    dirty = true;
+                }
+                dirty
+            })
+            .unwrap_or(false);
+            if changed {
+                recompute_layout(hwnd);
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
             return 0;
         }
         WM_LBUTTONDBLCLK => {
@@ -1201,6 +1262,10 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 KillTimer(hwnd, REFRESH_TIMER);
             }
             refresh(hwnd, None);
+            return 0;
+        }
+        WM_TIMER if wp == DRAG_SCROLL_TIMER => {
+            on_drag_scroll_timer(hwnd);
             return 0;
         }
         WM_GETMINMAXINFO => {
@@ -1782,6 +1847,9 @@ fn recompute_layout_for(state: &mut Manager, w: i32, h: i32, dpi: u32) -> RECT {
             .clamp(0, (total_grid_h - grid_view_h).max(0));
 
         l.grid_cols = cols;
+        l.grid_pad_x = pad_x;
+        l.grid_card_w = card_w;
+        l.grid_gap = gap;
         l.grid_content_h = total_grid_h;
         l.card_placements = placements;
         l.cards.clear();
@@ -1893,7 +1961,160 @@ fn hit_test(state: &Manager, _hwnd: HWND, x: i32, y: i32) -> Option<HitTarget> {
     None
 }
 
+fn card_content_rect(l: &Layout, placement: CardPlacement) -> RECT {
+    let x = l.grid_pad_x + placement.col as i32 * (l.grid_card_w + l.grid_gap);
+    RECT {
+        left: x,
+        top: placement.top,
+        right: x + l.grid_card_w,
+        bottom: placement.bottom,
+    }
+}
+
+fn marquee_content_rect(drag: &MarqueeDrag) -> RECT {
+    RECT {
+        left: drag.start_x.min(drag.cur_x),
+        top: drag.start_y.min(drag.cur_y),
+        right: drag.start_x.max(drag.cur_x),
+        bottom: drag.start_y.max(drag.cur_y),
+    }
+}
+
+fn marquee_client_rect(l: &Layout, grid_scroll: i32, drag: &MarqueeDrag) -> RECT {
+    let r = marquee_content_rect(drag);
+    RECT {
+        left: l.grid_rect.left + r.left,
+        top: l.grid_rect.top + r.top - grid_scroll,
+        right: l.grid_rect.left + r.right,
+        bottom: l.grid_rect.top + r.bottom - grid_scroll,
+    }
+}
+
+fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn apply_drag_selection(state: &mut Manager) {
+    let Some(drag) = state.drag_select.as_ref() else {
+        return;
+    };
+    let marquee = marquee_content_rect(drag);
+    let mut next = match drag.mode {
+        DragSelectMode::Replace => BTreeSet::new(),
+        DragSelectMode::Add | DragSelectMode::Toggle => drag.base_selected.clone(),
+    };
+    let mut first_hit = None;
+    let mut last_hit = None;
+    for (vis_idx, &placement) in state.layout.card_placements.iter().enumerate() {
+        if !rects_intersect(card_content_rect(&state.layout, placement), marquee) {
+            continue;
+        }
+        let Some(&note_idx) = state.visible.get(vis_idx) else {
+            continue;
+        };
+        let path = state.notes[note_idx].path.clone();
+        match drag.mode {
+            DragSelectMode::Replace | DragSelectMode::Add => {
+                next.insert(path);
+            }
+            DragSelectMode::Toggle => {
+                if !next.remove(&path) {
+                    next.insert(path);
+                }
+            }
+        }
+        if first_hit.is_none() {
+            first_hit = Some(vis_idx);
+        }
+        last_hit = Some(vis_idx);
+    }
+    state.selected = next;
+    if drag.mode == DragSelectMode::Replace {
+        state.anchor = first_hit;
+        state.focus_idx = last_hit;
+    } else if last_hit.is_some() {
+        state.focus_idx = last_hit;
+        if state.anchor.is_none() {
+            state.anchor = first_hit;
+        }
+    }
+}
+
+fn update_drag_scroll_timer(hwnd: HWND, drag: &mut MarqueeDrag, grid_rect: RECT, y: i32) {
+    let outside = drag.active && (y < grid_rect.top || y > grid_rect.bottom);
+    if outside && !drag.scroll_timer {
+        unsafe {
+            SetTimer(hwnd, DRAG_SCROLL_TIMER, 25, None);
+        }
+        drag.scroll_timer = true;
+    } else if !outside && drag.scroll_timer {
+        unsafe {
+            KillTimer(hwnd, DRAG_SCROLL_TIMER);
+        }
+        drag.scroll_timer = false;
+    }
+}
+
+fn on_drag_scroll_timer(hwnd: HWND) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let s = |v| scale(v, dpi);
+    let changed = with_manager(hwnd, |state| {
+        let grid_rect = state.layout.grid_rect;
+        let grid_w = (grid_rect.right - grid_rect.left).max(0);
+        let grid_h = (grid_rect.bottom - grid_rect.top).max(0);
+        let max_scroll = (state.layout.grid_content_h - grid_h).max(0);
+        let (last_x, last_y) = match state.drag_select.as_ref().filter(|d| d.active) {
+            Some(drag) => (drag.last_client_x, drag.last_client_y),
+            None => {
+                if let Some(drag) = &mut state.drag_select {
+                    drag.scroll_timer = false;
+                }
+                unsafe {
+                    KillTimer(hwnd, DRAG_SCROLL_TIMER);
+                }
+                return false;
+            }
+        };
+        let delta = if last_y < grid_rect.top {
+            let over = (grid_rect.top - last_y).max(1);
+            -((over / 2).clamp(s(6), s(36)))
+        } else if last_y > grid_rect.bottom {
+            let over = (last_y - grid_rect.bottom).max(1);
+            (over / 2).clamp(s(6), s(36))
+        } else {
+            if let Some(drag) = &mut state.drag_select {
+                drag.scroll_timer = false;
+            }
+            unsafe {
+                KillTimer(hwnd, DRAG_SCROLL_TIMER);
+            }
+            return false;
+        };
+        let next_scroll = (state.grid_scroll + delta).clamp(0, max_scroll);
+        if next_scroll == state.grid_scroll {
+            return false;
+        }
+        state.grid_scroll = next_scroll;
+        if let Some(drag) = &mut state.drag_select {
+            drag.cur_x = (last_x - grid_rect.left).clamp(0, grid_w);
+            drag.cur_y = (last_y - grid_rect.top + state.grid_scroll)
+                .clamp(0, state.layout.grid_content_h.max(grid_h));
+        }
+        apply_drag_selection(state);
+        true
+    })
+    .unwrap_or(false);
+    if changed {
+        recompute_layout(hwnd);
+        unsafe {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+}
+
 fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let threshold = scale(4, dpi).max(4);
     let handled_drag = with_manager(hwnd, |state| {
         if !state.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
@@ -1917,6 +2138,39 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             state.grid_scroll =
                 (start_scroll + (dy as i64 * max_scroll as i64 / track_h as i64) as i32)
                     .clamp(0, max_scroll);
+            return true;
+        }
+        if state.drag_select.is_some() {
+            let grid_rect = state.layout.grid_rect;
+            let grid_w = (grid_rect.right - grid_rect.left).max(0);
+            let grid_h = (grid_rect.bottom - grid_rect.top).max(0);
+            let max_y = state.layout.grid_content_h.max(grid_h);
+            let mut became_active = false;
+            if let Some(drag) = &mut state.drag_select {
+                drag.last_client_x = x;
+                drag.last_client_y = y;
+                if !drag.active {
+                    let dist = (x - drag.start_client_x)
+                        .abs()
+                        .max((y - drag.start_client_y).abs());
+                    if dist >= threshold {
+                        drag.active = true;
+                        became_active = true;
+                    }
+                }
+                if drag.active {
+                    drag.cur_x = (x - grid_rect.left).clamp(0, grid_w);
+                    drag.cur_y = (y - grid_rect.top + state.grid_scroll).clamp(0, max_y);
+                    update_drag_scroll_timer(hwnd, drag, grid_rect, y);
+                } else {
+                    return false;
+                }
+            }
+            if became_active {
+                state.pressed = None;
+                state.hover = None;
+            }
+            apply_drag_selection(state);
             return true;
         }
         let next_hover = hit_test(state, hwnd, x, y);
@@ -1978,19 +2232,54 @@ fn on_left_down(hwnd: HWND, x: i32, y: i32) {
             }
             return (true, down_focus);
         }
-        if hit.is_none() {
-            let in_grid = unsafe {
-                PtInRect(&state.layout.grid_rect, POINT { x, y }) != 0
+        let in_grid = unsafe { PtInRect(&state.layout.grid_rect, POINT { x, y }) != 0 };
+        let origin_card = match hit {
+            Some(HitTarget::Card(vis_idx)) => Some(vis_idx),
+            _ => None,
+        };
+        if in_grid && (hit.is_none() || origin_card.is_some()) {
+            let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+            let mode = if ctrl {
+                DragSelectMode::Toggle
+            } else if shift {
+                DragSelectMode::Add
+            } else {
+                DragSelectMode::Replace
             };
-            if in_grid && !state.selected.is_empty() {
+            let base_selected = state.selected.clone();
+            let base_anchor = state.anchor;
+            let base_focus = state.focus_idx;
+            if origin_card.is_none() && mode == DragSelectMode::Replace && !state.selected.is_empty()
+            {
                 state.selected.clear();
                 state.anchor = None;
                 state.focus_idx = None;
-                recompute_layout(hwnd);
-                unsafe {
-                    InvalidateRect(hwnd, null(), 0);
-                }
             }
+            let grid_rect = state.layout.grid_rect;
+            let gx = x - grid_rect.left;
+            let gy = y - grid_rect.top + state.grid_scroll;
+            state.drag_select = Some(MarqueeDrag {
+                start_client_x: x,
+                start_client_y: y,
+                last_client_x: x,
+                last_client_y: y,
+                start_x: gx,
+                start_y: gy,
+                cur_x: gx,
+                cur_y: gy,
+                base_selected,
+                base_anchor,
+                base_focus,
+                mode,
+                origin_card,
+                active: false,
+                scroll_timer: false,
+            });
+            unsafe {
+                SetCapture(hwnd);
+            }
+            return (true, down_focus);
         }
         unsafe {
             InvalidateRect(hwnd, null(), 0);
@@ -2039,6 +2328,28 @@ fn on_left_up(hwnd: HWND, x: i32, y: i32) {
                 ReleaseCapture();
             }
             state.pressed = None;
+            return Pending::None;
+        }
+        if let Some(drag) = state.drag_select.take() {
+            if drag.scroll_timer {
+                unsafe {
+                    KillTimer(hwnd, DRAG_SCROLL_TIMER);
+                }
+            }
+            unsafe {
+                ReleaseCapture();
+            }
+            let pressed = state.pressed.take();
+            if drag.active {
+                return Pending::None;
+            }
+            let hit = hit_test(state, hwnd, x, y);
+            if pressed == hit
+                && let Some(vis_idx) = drag.origin_card
+                && hit == Some(HitTarget::Card(vis_idx))
+            {
+                select_card(state, vis_idx);
+            }
             return Pending::None;
         }
         let pressed = state.pressed.take();
@@ -2325,6 +2636,34 @@ fn on_key_down(hwnd: HWND, vk: u16) -> bool {
         return true;
     }
     if vk == VK_ESCAPE {
+        let cancelled_drag = with_manager(hwnd, |state| {
+            let Some(drag) = state.drag_select.take() else {
+                return false;
+            };
+            if drag.scroll_timer {
+                unsafe {
+                    KillTimer(hwnd, DRAG_SCROLL_TIMER);
+                }
+            }
+            if drag.active {
+                state.selected = drag.base_selected;
+                state.anchor = drag.base_anchor;
+                state.focus_idx = drag.base_focus;
+            }
+            state.pressed = None;
+            unsafe {
+                ReleaseCapture();
+            }
+            true
+        })
+        .unwrap_or(false);
+        if cancelled_drag {
+            recompute_layout(hwnd);
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return true;
+        }
         let cleared = with_manager(hwnd, |state| {
             if state.selected.is_empty() {
                 false
@@ -3998,6 +4337,14 @@ fn render_manager_with_loader(
         unsafe {
             RestoreDC(dc, saved);
         }
+        if let Some(drag) = state.drag_select.as_ref().filter(|d| d.active) {
+            unsafe {
+                GdiFlush();
+            }
+            let marquee = marquee_client_rect(&state.layout, state.grid_scroll, drag);
+            let pixels = state.buffer.pixels();
+            draw_selection_marquee(pixels, width, height, state.layout.grid_rect, marquee);
+        }
         state.buffer.end(target, width, height);
 }
 
@@ -4433,6 +4780,36 @@ fn blend_dib(dst: u32, r: u32, g: u32, b: u32, alpha: f32) -> u32 {
     let ng = (g as f32 * a + dg * inv + 0.5).clamp(0.0, 255.0) as u32;
     let nb = (b as f32 * a + db * inv + 0.5).clamp(0.0, 255.0) as u32;
     0xff00_0000 | (nr << 16) | (ng << 8) | nb
+}
+
+fn draw_selection_marquee(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    clip: RECT,
+    rect: RECT,
+) {
+    let x0 = rect.left.max(clip.left).max(0);
+    let y0 = rect.top.max(clip.top).max(0);
+    let x1 = rect.right.min(clip.right).min(width);
+    let y1 = rect.bottom.min(clip.bottom).min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let r_ch = CARD_SEL_RING & 0xff;
+    let g_ch = (CARD_SEL_RING >> 8) & 0xff;
+    let b_ch = (CARD_SEL_RING >> 16) & 0xff;
+    let stride = width as usize;
+    for y in y0..y1 {
+        let row = y as usize * stride;
+        let on_h_edge = y == rect.top || y == rect.bottom - 1;
+        for x in x0..x1 {
+            let on_edge = on_h_edge || x == rect.left || x == rect.right - 1;
+            let alpha = if on_edge { 0.85 } else { 0.18 };
+            let idx = row + x as usize;
+            pixels[idx] = blend_dib(pixels[idx], r_ch, g_ch, b_ch, alpha);
+        }
+    }
 }
 
 fn fill_rect_px(pixels: &mut [u32], width: i32, height: i32, rect: RECT, color: u32) {
@@ -8126,6 +8503,168 @@ mod tests {
         unsafe {
             DestroyWindow(form_hwnd);
             UnregisterClassW(form_class, hinstance);
+        }
+    }
+
+    #[test]
+    fn drag_select_marquee_modes_threshold_cancel_and_render() {
+        let make_note = |name: &str| NoteEntry {
+            path: PathBuf::from(format!("{name}.md")),
+            title: name.to_owned(),
+            tags: Vec::new(),
+            color: DEFAULT_CUSTOM_COLOR,
+            open: false,
+            pinned: false,
+            preview: "body".to_owned(),
+            folded: "body".to_owned(),
+            live_rev: None,
+            modified: None,
+            timestamp: "1m ago".to_owned(),
+        };
+        let mut state = Manager {
+            notes: vec![
+                make_note("One"),
+                make_note("Two"),
+                make_note("Three"),
+                make_note("Four"),
+            ],
+            visible: vec![0, 1, 2, 3],
+            ..Default::default()
+        };
+        recompute_layout_for(&mut state, 860, 600, 96);
+        assert!(state.layout.cards.len() >= 2);
+        let c0 = state.layout.cards[0].rect;
+        let c1 = state.layout.cards[1].rect;
+        let grid = state.layout.grid_rect;
+
+        // 1. Replace marquee from empty gap across first two cards.
+        state.drag_select = Some(MarqueeDrag {
+            start_client_x: c0.left - 4,
+            start_client_y: c0.top,
+            last_client_x: c1.left + 10,
+            last_client_y: c0.top + 20,
+            start_x: (c0.left - 4) - grid.left,
+            start_y: c0.top - grid.top,
+            cur_x: (c1.left + 10) - grid.left,
+            cur_y: (c0.top + 20) - grid.top,
+            base_selected: BTreeSet::new(),
+            base_anchor: None,
+            base_focus: None,
+            mode: DragSelectMode::Replace,
+            origin_card: None,
+            active: true,
+            scroll_timer: false,
+        });
+        apply_drag_selection(&mut state);
+        assert_eq!(
+            state.selected,
+            [PathBuf::from("One.md"), PathBuf::from("Two.md")]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(state.anchor, Some(0));
+        assert_eq!(state.focus_idx, Some(1));
+
+        // 2. Rendering draws the translucent marquee border/fill inside grid_rect.
+        let screen = unsafe { GetDC(null_mut()) };
+        render_manager_with_loader(&mut state, screen, 860, 600, 96, false, false, &mut |_| None);
+        let marquee_client =
+            marquee_client_rect(&state.layout, state.grid_scroll, state.drag_select.as_ref().unwrap());
+        let bg_canvas_dib = to_dib_pixel(BG_CANVAS);
+        let edge_px = state.buffer.pixels()
+            [(marquee_client.top as usize) * 860 + (marquee_client.left as usize)];
+        assert_ne!(edge_px, bg_canvas_dib);
+        let outside_px = state.buffer.pixels()
+            [((marquee_client.top - 1).max(0) as usize) * 860 + (marquee_client.left as usize)];
+        assert_eq!(outside_px, bg_canvas_dib);
+
+        // 3. Add and Toggle modes preserve/flip base_selected.
+        let base: BTreeSet<PathBuf> = [PathBuf::from("Two.md"), PathBuf::from("Three.md")]
+            .into_iter()
+            .collect();
+        state.drag_select.as_mut().unwrap().base_selected = base.clone();
+        state.drag_select.as_mut().unwrap().mode = DragSelectMode::Add;
+        apply_drag_selection(&mut state);
+        assert_eq!(
+            state.selected,
+            [
+                PathBuf::from("One.md"),
+                PathBuf::from("Two.md"),
+                PathBuf::from("Three.md"),
+            ]
+            .into_iter()
+            .collect()
+        );
+
+        state.drag_select.as_mut().unwrap().mode = DragSelectMode::Toggle;
+        apply_drag_selection(&mut state);
+        assert_eq!(
+            state.selected,
+            [PathBuf::from("One.md"), PathBuf::from("Three.md")]
+                .into_iter()
+                .collect()
+        );
+
+        // 4. Real HWND drag starting on a card respects threshold, selects on drag,
+        //    and restores base selection on Escape.
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let mgr_class = w!("tackmd.DragSelectTest");
+        let mgr_spec = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(manager_proc),
+            hInstance: hinstance,
+            lpszClassName: mgr_class,
+            ..Default::default()
+        };
+        unsafe {
+            assert_ne!(RegisterClassW(&mgr_spec), 0);
+        }
+        let hwnd = create_manager_window(mgr_class);
+        assert!(!hwnd.is_null());
+        with_manager(hwnd, |s| {
+            s.notes = vec![make_note("One"), make_note("Two"), make_note("Three")];
+            s.visible = vec![0, 1, 2];
+            s.selected.insert(PathBuf::from("Three.md"));
+            s.anchor = Some(2);
+            s.focus_idx = Some(2);
+        });
+        recompute_layout(hwnd);
+        let (card0, card1) = with_manager(hwnd, |s| (s.layout.cards[0].rect, s.layout.cards[1].rect)).unwrap();
+        // Sub-threshold click on card 0 keeps normal single-click selection behavior.
+        let start_x = card0.left + 10;
+        let start_y = card0.top + 40;
+        on_left_down(hwnd, start_x, start_y);
+        on_mouse_move(hwnd, start_x + 2, start_y + 1);
+        assert!(with_manager(hwnd, |s| !s.drag_select.as_ref().unwrap().active).unwrap());
+        on_left_up(hwnd, start_x + 2, start_y + 1);
+        assert_eq!(
+            with_manager(hwnd, |s| s.selected.clone()).unwrap(),
+            [PathBuf::from("One.md")].into_iter().collect()
+        );
+
+        // Dragging from card 0 across card 1 activates marquee and selects both.
+        on_left_down(hwnd, start_x, start_y);
+        on_mouse_move(hwnd, card1.left + 10, start_y + 10);
+        assert!(with_manager(hwnd, |s| s.drag_select.as_ref().unwrap().active).unwrap());
+        assert_eq!(
+            with_manager(hwnd, |s| s.selected.clone()).unwrap(),
+            [PathBuf::from("One.md"), PathBuf::from("Two.md")]
+                .into_iter()
+                .collect()
+        );
+
+        // Escape cancels active drag and restores selection before drag began.
+        assert!(on_key_down(hwnd, VK_ESCAPE));
+        assert!(with_manager(hwnd, |s| s.drag_select.is_none()).unwrap());
+        assert_eq!(
+            with_manager(hwnd, |s| s.selected.clone()).unwrap(),
+            [PathBuf::from("One.md")].into_iter().collect()
+        );
+
+        unsafe {
+            ReleaseDC(null_mut(), screen);
+            DestroyWindow(hwnd);
+            UnregisterClassW(mgr_class, hinstance);
         }
     }
 }
