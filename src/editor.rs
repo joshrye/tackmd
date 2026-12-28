@@ -610,13 +610,19 @@ pub struct Palette {
 impl Palette {
     pub fn custom(color: u32) -> Self {
         let color = color & 0x00ff_ffff;
+        for id in 0..=6 {
+            let preset = Self::theme(id);
+            if preset.paper == color {
+                return preset;
+            }
+        }
         let r = color & 0xff;
         let g = (color >> 8) & 0xff;
         let b = (color >> 16) & 0xff;
         let luma = (299 * r + 587 * g + 114 * b) / 1000;
         if luma < 128 {
-            let default_selection = rgb(62, 81, 110);
-            let close = (r as i32 - 62).abs() + (g as i32 - 81).abs() + (b as i32 - 110).abs() < 60;
+            let default_selection = rgb(48, 72, 108);
+            let close = (r as i32 - 48).abs() + (g as i32 - 72).abs() + (b as i32 - 108).abs() < 60;
             Self {
                 paper: color,
                 title: mix_color(color, rgb(255, 255, 255), 24),
@@ -672,7 +678,7 @@ impl Palette {
                 text: rgb(239, 240, 243),
                 muted: rgb(182, 186, 195),
                 ink: rgb(146, 205, 255),
-                selection: rgb(62, 81, 110),
+                selection: rgb(48, 72, 108),
             }
         } else {
             Self {
@@ -698,17 +704,41 @@ pub fn mix_color(a: u32, b: u32, weight_b: u32) -> u32 {
 }
 
 #[derive(Default)]
-pub struct Fonts(Vec<(u32, u16, HFONT)>);
+pub struct Fonts(Vec<(u32, u16, HFONT, i32)>);
 impl Fonts {
     pub fn get(&mut self, dpi: u32, heading: u8, flags: u16) -> HFONT {
+        self.entry_index(dpi, heading, flags)
+            .map_or(null_mut(), |idx| self.0[idx].2)
+    }
+
+    fn get_with_height(&mut self, dc: HDC, dpi: u32, heading: u8, flags: u16) -> (HFONT, i32) {
+        let Some(idx) = self.entry_index(dpi, heading, flags) else {
+            return (null_mut(), 0);
+        };
+        let font = self.0[idx].2;
+        let cached_h = self.0[idx].3;
+        if cached_h > 0 {
+            return (font, cached_h);
+        }
+        let mut tm = TEXTMETRICW::default();
+        unsafe {
+            SelectObject(dc, font);
+            GetTextMetricsW(dc, &mut tm);
+        }
+        let height = tm.tmHeight.max(1);
+        self.0[idx].3 = height;
+        (font, height)
+    }
+
+    fn entry_index(&mut self, dpi: u32, heading: u8, flags: u16) -> Option<usize> {
         let style = flags & (BOLD | ITALIC | STRIKE | CODE | LINK);
         let key = u16::from(heading) << 8 | style;
-        if let Some((_, _, font)) = self
+        if let Some(idx) = self
             .0
             .iter()
-            .find(|&&(scale, id, _)| scale == dpi && id == key)
+            .position(|&(scale, id, _, _)| scale == dpi && id == key)
         {
-            return *font;
+            return Some(idx);
         }
         let size = [15, 23, 20, 17][heading as usize];
         let face = if flags & CODE != 0 {
@@ -739,14 +769,15 @@ impl Fonts {
             )
         };
         if !font.is_null() {
-            self.0.push((dpi, key, font));
+            self.0.push((dpi, key, font, 0));
+            return Some(self.0.len() - 1);
         }
-        font
+        None
     }
 }
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for &(_, _, font) in &self.0 {
+        for &(_, _, font, _) in &self.0 {
             unsafe {
                 DeleteObject(font);
             }
@@ -755,23 +786,50 @@ impl Drop for Fonts {
 }
 
 #[derive(Default)]
-pub struct Brushes(Vec<(u32, HBRUSH)>);
+pub struct Brushes {
+    brushes: Vec<(u32, HBRUSH)>,
+    pens: Vec<(u32, HPEN)>,
+}
 impl Brushes {
     pub fn brush(&mut self, color: u32) -> HBRUSH {
-        if let Some((_, brush)) = self.0.iter().find(|&&(value, _)| value == color) {
-            return *brush;
+        if let Some(pos) = self.brushes.iter().position(|&(value, _)| value == color) {
+            let last = self.brushes.len() - 1;
+            if pos < last {
+                self.brushes[pos..].rotate_left(1);
+            }
+            return self.brushes[last].1;
         }
         let brush = unsafe { CreateSolidBrush(color) };
         if !brush.is_null() {
-            if self.0.len() >= 64 {
-                let (_, oldest) = self.0.remove(0);
+            if self.brushes.len() >= 64 {
+                let (_, oldest) = self.brushes.remove(0);
                 unsafe {
                     DeleteObject(oldest);
                 }
             }
-            self.0.push((color, brush));
+            self.brushes.push((color, brush));
         }
         brush
+    }
+    pub fn pen(&mut self, color: u32) -> HPEN {
+        if let Some(pos) = self.pens.iter().position(|&(value, _)| value == color) {
+            let last = self.pens.len() - 1;
+            if pos < last {
+                self.pens[pos..].rotate_left(1);
+            }
+            return self.pens[last].1;
+        }
+        let pen = unsafe { CreatePen(PS_SOLID, 1, color) };
+        if !pen.is_null() {
+            if self.pens.len() >= 32 {
+                let (_, oldest) = self.pens.remove(0);
+                unsafe {
+                    DeleteObject(oldest);
+                }
+            }
+            self.pens.push((color, pen));
+        }
+        pen
     }
     pub fn fill(&mut self, dc: HDC, rect: RECT, color: u32) {
         unsafe {
@@ -781,9 +839,14 @@ impl Brushes {
 }
 impl Drop for Brushes {
     fn drop(&mut self) {
-        for &(_, brush) in &self.0 {
+        for &(_, brush) in &self.brushes {
             unsafe {
                 DeleteObject(brush);
+            }
+        }
+        for &(_, pen) in &self.pens {
+            unsafe {
+                DeleteObject(pen);
             }
         }
     }
@@ -809,6 +872,7 @@ pub struct Layout {
     runs: Vec<Run>,
     units: Vec<u16>,
     pub height: i32,
+    has_images: bool,
 }
 
 pub struct LayoutParams<'a> {
@@ -818,9 +882,13 @@ pub struct LayoutParams<'a> {
     pub file: &'a Path,
 }
 
-fn measure(dc: HDC, units: &mut Vec<u16>, text: &str) -> i32 {
+fn fill_units(units: &mut Vec<u16>, text: &str) {
     units.clear();
     units.extend(text.encode_utf16().map(|c| if c == 9 { 32 } else { c }));
+}
+
+fn measure(dc: HDC, units: &mut Vec<u16>, text: &str) -> i32 {
+    fill_units(units, text);
     let mut result = SIZE::default();
     if !units.is_empty() {
         unsafe {
@@ -841,6 +909,7 @@ impl Layout {
     ) {
         self.rows.clear();
         self.runs.clear();
+        self.has_images = false;
         let dpi = params.dpi;
         let margin = scale(12, dpi);
         let right = (params.width - margin).max(margin + scale(20, dpi));
@@ -879,6 +948,7 @@ impl Layout {
                     continue;
                 }
                 if span.flags & IMAGE != 0 {
+                    self.has_images = true;
                     let max_width = (right - hanging).max(1).min(scale(300, dpi));
                     let (w, h) = images
                         .size(params.file, &ed.text[span.target()], max_width)
@@ -1150,23 +1220,27 @@ impl Layout {
         let offset_x = params.left;
         let offset = params.top - ed.scroll;
         let selection = ed.selection();
-        let visible: Vec<_> = self
-            .runs
-            .iter()
-            .filter(|run| {
-                run.span.flags & IMAGE != 0
-                    && run.rect.bottom + offset > params.viewport.top
-                    && run.rect.top + offset < params.viewport.bottom
-            })
-            .filter_map(|run| {
-                Some((
-                    crate::images::image_path(params.file, &ed.text[run.span.target()])?,
-                    run.rect.right - run.rect.left,
-                    run.rect.bottom - run.rect.top,
-                ))
-            })
-            .collect();
-        resources.images.finish_view(params.hwnd, &visible);
+        if self.has_images {
+            let visible: Vec<_> = self
+                .runs
+                .iter()
+                .filter(|run| {
+                    run.span.flags & IMAGE != 0
+                        && run.rect.bottom + offset > params.viewport.top
+                        && run.rect.top + offset < params.viewport.bottom
+                })
+                .filter_map(|run| {
+                    Some((
+                        crate::images::image_path(params.file, &ed.text[run.span.target()])?,
+                        run.rect.right - run.rect.left,
+                        run.rect.bottom - run.rect.top,
+                    ))
+                })
+                .collect();
+            resources.images.finish_view(params.hwnd, &visible);
+        } else {
+            resources.images.finish_view(params.hwnd, &[]);
+        }
         unsafe {
             SetBkMode(dc, TRANSPARENT as i32);
         }
@@ -1213,8 +1287,9 @@ impl Layout {
                 }
                 continue;
             }
+            let (font, tm_height) = resources.fonts.get_with_height(dc, dpi, run.heading, flags);
             unsafe {
-                SelectObject(dc, resources.fonts.get(dpi, run.heading, flags));
+                SelectObject(dc, font);
             }
             if flags & CODE != 0 {
                 let previous_brush =
@@ -1268,13 +1343,12 @@ impl Layout {
                 }
                 if ed.text.as_bytes().get(run.span.dest as usize) != Some(&b' ') {
                     unsafe {
-                        let pen = CreatePen(PS_SOLID, 1, params.palette.ink);
+                        let pen = resources.brushes.pen(params.palette.ink);
                         let old = SelectObject(dc, pen);
                         MoveToEx(dc, square.left + size / 5, center, null_mut());
                         LineTo(dc, square.left + size * 2 / 5, center + size / 4);
                         LineTo(dc, square.right - size / 6, square.top + size / 5);
                         SelectObject(dc, old);
-                        DeleteObject(pen);
                     }
                 }
                 continue;
@@ -1291,10 +1365,8 @@ impl Layout {
                 continue;
             }
             let pad = if flags & CODE != 0 { scale(3, dpi) } else { 0 };
-            measure(dc, &mut self.units, &ed.text[range]);
-            let mut tm = TEXTMETRICW::default();
+            fill_units(&mut self.units, &ed.text[range]);
             unsafe {
-                GetTextMetricsW(dc, &mut tm);
                 SetTextColor(
                     dc,
                     if flags & LINK != 0 {
@@ -1306,7 +1378,7 @@ impl Layout {
                 TextOutW(
                     dc,
                     rect.left + pad,
-                    center - tm.tmHeight / 2,
+                    center - tm_height / 2,
                     self.units.as_ptr(),
                     self.units.len() as i32,
                 );
@@ -1339,7 +1411,22 @@ pub struct DrawParams<'a> {
 }
 
 pub fn draw_text(dc: HDC, font: HFONT, text: &str, mut rect: RECT, color: u32, flags: u32) {
-    let units = wide(text);
+    if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let mut stack = [0u16; 256];
+    let mut heap = Vec::new();
+    let mut len = 0usize;
+    let units: &[u16] = if text.len() <= stack.len() {
+        for unit in text.encode_utf16() {
+            stack[len] = unit;
+            len += 1;
+        }
+        &stack[..len]
+    } else {
+        heap.extend(text.encode_utf16());
+        &heap
+    };
     unsafe {
         SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -1347,7 +1434,7 @@ pub fn draw_text(dc: HDC, font: HFONT, text: &str, mut rect: RECT, color: u32, f
         DrawTextW(
             dc,
             units.as_ptr(),
-            units.len() as i32 - 1,
+            units.len() as i32,
             &mut rect,
             flags | DT_NOPREFIX,
         );
@@ -1380,6 +1467,18 @@ mod tests {
         let purple = Palette::theme(6);
         assert_eq!(purple.paper, rgb(238, 229, 252));
         assert_eq!(purple.text, rgb(41, 41, 40));
+
+        // Built-in theme colors resolve to exact preset palettes instead of mix_color approximations.
+        for id in 0..=6 {
+            let preset = Palette::theme(id);
+            let resolved = Palette::custom(preset.paper);
+            assert_eq!(resolved.title, preset.title);
+            assert_eq!(resolved.code, preset.code);
+            assert_eq!(resolved.selection, preset.selection);
+            assert_eq!(resolved.text, preset.text);
+            assert_eq!(resolved.muted, preset.muted);
+            assert_eq!(resolved.ink, preset.ink);
+        }
     }
 
     #[test]

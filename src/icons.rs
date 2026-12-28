@@ -128,7 +128,11 @@ impl Icons {
 
     fn get_or_create_bitmap(&mut self, key: BitmapKey) -> Option<(HBITMAP, i32, i32)> {
         if let Some(pos) = self.bitmaps.iter().position(|entry| entry.key == key) {
-            let entry = &self.bitmaps[pos];
+            let last = self.bitmaps.len() - 1;
+            if pos < last {
+                self.bitmaps[pos..].rotate_left(1);
+            }
+            let entry = &self.bitmaps[last];
             return Some((entry.bitmap, entry.width, entry.height));
         }
         let mask_idx = self.get_or_create_mask(key.mask)?;
@@ -154,7 +158,11 @@ impl Icons {
 
     fn get_or_create_mask(&mut self, key: MaskKey) -> Option<usize> {
         if let Some(pos) = self.masks.iter().position(|entry| entry.key == key) {
-            return Some(pos);
+            let last = self.masks.len() - 1;
+            if pos < last {
+                self.masks[pos..].rotate_left(1);
+            }
+            return Some(last);
         }
         let dc = self.ensure_dc()?;
         let dilate_px = f32::from(key.dilate_q) / 100.0;

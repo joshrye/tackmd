@@ -109,14 +109,84 @@ struct Popup {
     dragging_slider: bool,
     picking_color: bool,
     font: HFONT,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    bits: *mut u32,
+    buf_w: i32,
+    buf_h: i32,
 }
 
 impl Drop for Popup {
     fn drop(&mut self) {
-        if !self.font.is_null() {
-            unsafe {
+        unsafe {
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+            }
+            if !self.font.is_null() {
                 DeleteObject(self.font);
             }
+        }
+    }
+}
+
+impl Popup {
+    fn ensure_buffer(&mut self, target: HDC, w: i32, h: i32) -> Option<(HDC, &mut [u32])> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        unsafe {
+            if self.mem_dc.is_null() {
+                self.mem_dc = CreateCompatibleDC(target);
+            }
+            if self.mem_dc.is_null() {
+                return None;
+            }
+            if self.bitmap.is_null() || self.bits.is_null() || self.buf_w != w || self.buf_h != h {
+                if !self.bitmap.is_null() {
+                    DeleteObject(self.bitmap);
+                    self.bitmap = null_mut();
+                    self.bits = null_mut();
+                    self.buf_w = 0;
+                    self.buf_h = 0;
+                }
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut std::ffi::c_void = null_mut();
+                let bmp = CreateDIBSection(
+                    self.mem_dc,
+                    &info,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    null_mut(),
+                    0,
+                );
+                if bmp.is_null() || bits.is_null() {
+                    if !bmp.is_null() {
+                        DeleteObject(bmp);
+                    }
+                    return None;
+                }
+                SelectObject(self.mem_dc, bmp);
+                self.bitmap = bmp;
+                self.bits = bits.cast();
+                self.buf_w = w;
+                self.buf_h = h;
+            }
+            let pixels = std::slice::from_raw_parts_mut(self.bits, (w * h) as usize);
+            Some((self.mem_dc, pixels))
         }
     }
 }
@@ -224,6 +294,11 @@ pub fn open(note: HWND, dpi: u32, anchor: RECT, color: u32, opacity: u8) {
         dragging_slider: false,
         picking_color: false,
         font,
+        mem_dc: null_mut(),
+        bitmap: null_mut(),
+        bits: null_mut(),
+        buf_w: 0,
+        buf_h: 0,
     })));
     let hwnd = unsafe {
         CreateWindowExW(
@@ -455,6 +530,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         popup.opacity = next;
                         unsafe {
                             InvalidateRect(hwnd, null(), 0);
+                            UpdateWindow(hwnd);
                         }
                         Some((popup.note, next))
                     } else {
@@ -478,6 +554,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         popup.opacity = next;
                         unsafe {
                             InvalidateRect(hwnd, null(), 0);
+                            UpdateWindow(hwnd);
                         }
                         return Some((popup.note, next));
                     }
@@ -527,6 +604,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     unsafe {
                         SetCapture(hwnd);
                         InvalidateRect(hwnd, null(), 0);
+                        UpdateWindow(hwnd);
                     }
                     return Action::Slider(popup.note, opacity);
                 }
@@ -608,21 +686,70 @@ fn pack_bgra(r: u8, g: u8, b: u8) -> u32 {
 }
 
 fn blend_over(dst: u32, src: (u8, u8, u8), alpha: f32) -> u32 {
-    let alpha = alpha.clamp(0.0, 1.0);
-    if alpha <= 0.0 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    if a == 0 {
         return dst;
     }
-    if alpha >= 1.0 {
+    if a >= 255 {
         return pack_bgra(src.0, src.1, src.2);
     }
-    let db = (dst & 0xff) as f32;
-    let dg = ((dst >> 8) & 0xff) as f32;
-    let dr = ((dst >> 16) & 0xff) as f32;
-    let inv = 1.0 - alpha;
-    let r = (dr * inv + f32::from(src.0) * alpha + 0.5) as u8;
-    let g = (dg * inv + f32::from(src.1) * alpha + 0.5) as u8;
-    let b = (db * inv + f32::from(src.2) * alpha + 0.5) as u8;
-    pack_bgra(r, g, b)
+    let db = dst & 0xff;
+    let dg = (dst >> 8) & 0xff;
+    let dr = (dst >> 16) & 0xff;
+    let inv = 255 - a;
+    let mix = |s: u8, d: u32| -> u8 {
+        let t = u32::from(s) * a + d * inv + 128;
+        ((t + (t >> 8)) >> 8) as u8
+    };
+    pack_bgra(mix(src.0, dr), mix(src.1, dg), mix(src.2, db))
+}
+
+struct PopupTheme {
+    bg: (u8, u8, u8),
+    border: (u8, u8, u8),
+    divider: (u8, u8, u8),
+    selected_ring: (u8, u8, u8),
+    hover_ring: (u8, u8, u8),
+    track: (u8, u8, u8),
+    track_fill: (u8, u8, u8),
+    thumb_border: (u8, u8, u8),
+    thumb_fill: (u8, u8, u8),
+    text: u32,
+}
+
+fn is_dark_color(color: u32) -> bool {
+    let (r, g, b) = color_parts(color);
+    (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000 < 128
+}
+
+fn popup_theme(note_color: u32) -> PopupTheme {
+    if is_dark_color(note_color) {
+        PopupTheme {
+            bg: (36, 38, 43),
+            border: (68, 71, 78),
+            divider: (58, 61, 68),
+            selected_ring: (218, 222, 230),
+            hover_ring: (120, 124, 134),
+            track: (68, 71, 78),
+            track_fill: (148, 156, 170),
+            thumb_border: (186, 192, 204),
+            thumb_fill: (239, 240, 243),
+            text: rgb(239, 240, 243),
+        }
+    } else {
+        PopupTheme {
+            bg: (250, 250, 250),
+            border: (214, 216, 220),
+            divider: (228, 229, 232),
+            selected_ring: (68, 70, 74),
+            hover_ring: (185, 188, 194),
+            track: (208, 210, 214),
+            track_fill: (140, 144, 152),
+            thumb_border: (122, 126, 134),
+            thumb_fill: (255, 255, 255),
+            text: rgb(41, 41, 40),
+        }
+    }
 }
 
 struct Canvas<'a> {
@@ -637,15 +764,25 @@ impl Canvas<'_> {
         let max_x = (cx + radius + 1.5).ceil().min(self.width as f32 - 1.0) as i32;
         let min_y = (cy - radius - 1.5).floor().max(0.0) as i32;
         let max_y = (cy + radius + 1.5).ceil().min(self.height as f32 - 1.0) as i32;
+        let outer_lim_sq = (radius + 0.5) * (radius + 0.5);
+        let inner_r = (radius - 0.5).max(0.0);
+        let inner_lim_sq = inner_r * inner_r;
+        let solid = pack_bgra(color.0, color.1, color.2);
         for y in min_y..=max_y {
             let row = y as usize * self.width as usize;
             let dy = y as f32 + 0.5 - cy;
+            let dy_sq = dy * dy;
             for x in min_x..=max_x {
                 let dx = x as f32 + 0.5 - cx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let alpha = (radius + 0.5 - dist).clamp(0.0, 1.0);
-                if alpha > 0.0 {
-                    let idx = row + x as usize;
+                let dist_sq = dx * dx + dy_sq;
+                if dist_sq >= outer_lim_sq {
+                    continue;
+                }
+                let idx = row + x as usize;
+                if dist_sq <= inner_lim_sq {
+                    self.pixels[idx] = solid;
+                } else {
+                    let alpha = (radius + 0.5 - dist_sq.sqrt()).clamp(0.0, 1.0);
                     self.pixels[idx] = blend_over(self.pixels[idx], color, alpha);
                 }
             }
@@ -657,12 +794,20 @@ impl Canvas<'_> {
         let max_x = (cx + outer + 1.5).ceil().min(self.width as f32 - 1.0) as i32;
         let min_y = (cy - outer - 1.5).floor().max(0.0) as i32;
         let max_y = (cy + outer + 1.5).ceil().min(self.height as f32 - 1.0) as i32;
+        let outer_lim_sq = (outer + 0.5) * (outer + 0.5);
+        let inner_skip = (inner - 0.5).max(0.0);
+        let inner_lim_sq = inner_skip * inner_skip;
         for y in min_y..=max_y {
             let row = y as usize * self.width as usize;
             let dy = y as f32 + 0.5 - cy;
+            let dy_sq = dy * dy;
             for x in min_x..=max_x {
                 let dx = x as f32 + 0.5 - cx;
-                let dist = (dx * dx + dy * dy).sqrt();
+                let dist_sq = dx * dx + dy_sq;
+                if dist_sq >= outer_lim_sq || dist_sq <= inner_lim_sq {
+                    continue;
+                }
+                let dist = dist_sq.sqrt();
                 let a_outer = (outer + 0.5 - dist).clamp(0.0, 1.0);
                 let a_inner = (dist - (inner - 0.5)).clamp(0.0, 1.0);
                 let alpha = a_outer.min(a_inner);
@@ -724,7 +869,7 @@ impl Canvas<'_> {
     }
 }
 
-fn paint_popup(hwnd: HWND, popup: &Popup) {
+fn paint_popup(hwnd: HWND, popup: &mut Popup) {
     let mut ps = PAINTSTRUCT::default();
     let dc = unsafe { BeginPaint(hwnd, &mut ps) };
     if dc.is_null() {
@@ -732,10 +877,23 @@ fn paint_popup(hwnd: HWND, popup: &Popup) {
     }
     let metrics = Metrics::new(popup.dpi);
     let (w, h) = (metrics.width, metrics.height);
-    let mut pixels = vec![pack_bgra(250, 250, 250); (w * h) as usize];
+    let dpi = popup.dpi;
+    let color = popup.color;
+    let opacity = popup.opacity;
+    let hover_swatch = popup.hover_swatch;
+    let font = popup.font;
+    let theme = popup_theme(color);
+
+    let Some((mem_dc, pixels)) = popup.ensure_buffer(dc, w, h) else {
+        unsafe {
+            EndPaint(hwnd, &ps);
+        }
+        return;
+    };
+    pixels.fill(pack_bgra(theme.bg.0, theme.bg.1, theme.bg.2));
 
     // Subtle 1px outer border
-    let border = pack_bgra(214, 216, 220);
+    let border = pack_bgra(theme.border.0, theme.border.1, theme.border.2);
     for x in 0..w as usize {
         pixels[x] = border;
         pixels[(h as usize - 1) * w as usize + x] = border;
@@ -747,7 +905,7 @@ fn paint_popup(hwnd: HWND, popup: &Popup) {
 
     let s = metrics.scale;
     let mut canvas = Canvas {
-        pixels: &mut pixels,
+        pixels,
         width: w,
         height: h,
     };
@@ -760,15 +918,13 @@ fn paint_popup(hwnd: HWND, popup: &Popup) {
             (
                 swatch.fill,
                 swatch.border,
-                popup.color == crate::editor::Palette::theme(swatch.theme).paper,
+                color == editor::Palette::theme(swatch.theme).paper,
                 false,
             )
         } else {
-            let custom = popup.color & 0x00ff_ffff;
-            let (r, g, b) = color_parts(custom);
-            let luma = (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000;
-            let rim = if luma < 128 {
-                mix_color(custom, rgb(255, 255, 255), 26)
+            let custom = color & 0x00ff_ffff;
+            let rim = if is_dark_color(custom) {
+                mix_color(custom, rgb(255, 255, 255), 42)
             } else {
                 mix_color(custom, rgb(0, 0, 0), 38)
             };
@@ -788,15 +944,15 @@ fn paint_popup(hwnd: HWND, popup: &Popup) {
                 cy,
                 metrics.swatch_r + 2.2 * s,
                 metrics.swatch_r + 4.1 * s,
-                (68, 70, 74),
+                theme.selected_ring,
             );
-        } else if popup.hover_swatch == Some(i) {
+        } else if hover_swatch == Some(i) {
             canvas.ring(
                 cx,
                 cy,
                 metrics.swatch_r + 2.0 * s,
                 metrics.swatch_r + 3.5 * s,
-                (185, 188, 194),
+                theme.hover_ring,
             );
         }
 
@@ -809,9 +965,7 @@ fn paint_popup(hwnd: HWND, popup: &Popup) {
         );
 
         if is_custom {
-            let (r, g, b) = color_parts(fill);
-            let luma = (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000;
-            let glyph = if luma < 128 {
+            let glyph = if is_dark_color(fill) {
                 (232, 234, 238)
             } else {
                 (64, 66, 70)
@@ -821,97 +975,66 @@ fn paint_popup(hwnd: HWND, popup: &Popup) {
     }
 
     // Opacity slider track & thumb
-    let thumb_x = metrics.thumb_x(popup.opacity);
+    let thumb_x = metrics.thumb_x(opacity);
     let track_r = 2.2 * s;
     canvas.capsule(
         metrics.track_left,
         metrics.track_right,
         metrics.slider_cy,
         track_r,
-        (208, 210, 214),
+        theme.track,
     );
     canvas.capsule(
         metrics.track_left,
         thumb_x,
         metrics.slider_cy,
         track_r,
-        (164, 166, 172),
+        theme.track_fill,
     );
     let thumb_r = 7.5 * s;
-    canvas.circle(thumb_x, metrics.slider_cy, thumb_r, (132, 135, 140));
+    canvas.circle(thumb_x, metrics.slider_cy, thumb_r, theme.thumb_border);
     canvas.circle(
         thumb_x,
         metrics.slider_cy,
         (thumb_r - 1.9 * s).max(1.0),
-        (255, 255, 255),
+        theme.thumb_fill,
     );
 
     // Horizontal divider
-    let div_left = scale(14, popup.dpi).max(1);
-    let div_right = (w - scale(14, popup.dpi)).min(w - 1);
-    let div_color = pack_bgra(228, 229, 232);
+    let div_left = scale(14, dpi).max(1);
+    let div_right = (w - scale(14, dpi)).min(w - 1);
+    let div_color = pack_bgra(theme.divider.0, theme.divider.1, theme.divider.2);
     if metrics.divider_y > 0 && metrics.divider_y < h {
         let row = metrics.divider_y as usize * w as usize;
-        for x in div_left..div_right {
-            pixels[row + x as usize] = div_color;
-        }
-    }
-
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    unsafe {
-        SetDIBitsToDevice(
-            dc,
-            0,
-            0,
-            w as u32,
-            h as u32,
-            0,
-            0,
-            0,
-            h as u32,
-            pixels.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-        );
+        canvas.pixels[row + div_left as usize..row + div_right as usize].fill(div_color);
     }
 
     let label_rect = RECT {
-        left: scale(16, popup.dpi),
-        top: scale(60, popup.dpi),
-        right: w - scale(16, popup.dpi),
-        bottom: scale(82, popup.dpi),
+        left: scale(16, dpi),
+        top: scale(60, dpi),
+        right: w - scale(16, dpi),
+        bottom: scale(82, dpi),
     };
-    let text_color = rgb(41, 41, 40);
     draw_text(
-        dc,
-        popup.font,
+        mem_dc,
+        font,
         "Opacity",
         label_rect,
-        text_color,
+        theme.text,
         DT_SINGLELINE | DT_VCENTER | DT_LEFT,
     );
-    let pct = format!("{}%", popup.opacity);
+    let pct = format!("{opacity}%");
     draw_text(
-        dc,
-        popup.font,
+        mem_dc,
+        font,
         &pct,
         label_rect,
-        text_color,
+        theme.text,
         DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
     );
 
     unsafe {
+        BitBlt(dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
     }
 }
@@ -939,5 +1062,16 @@ mod tests {
         assert_eq!(metrics.opacity_from_x(metrics.width + 10), 100);
         let mid_x = ((metrics.track_left + metrics.track_right) * 0.5).round() as i32;
         assert_eq!(metrics.opacity_from_x(mid_x), 60);
+    }
+
+    #[test]
+    fn popup_theme_matches_dark_and_light_notes() {
+        let dark = popup_theme(editor::Palette::theme(2).paper);
+        assert!(dark.bg.0 < 64 && dark.bg.1 < 64 && dark.bg.2 < 64);
+        assert_eq!(dark.text, rgb(239, 240, 243));
+
+        let light = popup_theme(editor::Palette::theme(1).paper);
+        assert!(light.bg.0 > 240 && light.bg.1 > 240 && light.bg.2 > 240);
+        assert_eq!(light.text, rgb(41, 41, 40));
     }
 }

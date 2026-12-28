@@ -107,7 +107,7 @@ impl Default for Scratch {
     }
 }
 impl Scratch {
-    fn begin(&mut self, target: HDC, rect: RECT) -> Option<(HDC, HGDIOBJ)> {
+    fn begin(&mut self, target: HDC, rect: RECT, inner: RECT) -> Option<(HDC, HGDIOBJ)> {
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         if width <= 0
             || height <= 0
@@ -160,7 +160,41 @@ impl Scratch {
                 self.width = width;
                 self.height = height;
             }
-            std::ptr::write_bytes(self.bits, 0, (width * height) as usize);
+            let covered = intersect_rect(rect, inner);
+            let stride = width as usize;
+            if covered.left >= covered.right || covered.top >= covered.bottom {
+                std::ptr::write_bytes(self.bits, 0, stride * height as usize);
+            } else if covered.left != rect.left
+                || covered.top != rect.top
+                || covered.right != rect.right
+                || covered.bottom != rect.bottom
+            {
+                let top_h = (covered.top - rect.top) as usize;
+                let bot_y = (covered.bottom - rect.top) as usize;
+                let left_w = (covered.left - rect.left) as usize;
+                let right_x = (covered.right - rect.left) as usize;
+                if top_h > 0 {
+                    std::ptr::write_bytes(self.bits, 0, top_h * stride);
+                }
+                if bot_y < height as usize {
+                    std::ptr::write_bytes(
+                        self.bits.add(bot_y * stride),
+                        0,
+                        (height as usize - bot_y) * stride,
+                    );
+                }
+                if left_w > 0 || right_x < stride {
+                    for y in top_h..bot_y {
+                        let row = self.bits.add(y * stride);
+                        if left_w > 0 {
+                            std::ptr::write_bytes(row, 0, left_w);
+                        }
+                        if right_x < stride {
+                            std::ptr::write_bytes(row.add(right_x), 0, stride - right_x);
+                        }
+                    }
+                }
+            }
             let previous = SelectObject(self.dc, self.bitmap);
             SetViewportOrgEx(self.dc, -rect.left, -rect.top, null_mut());
             self.last = Some(Instant::now());
@@ -188,18 +222,22 @@ impl Scratch {
         if alpha == 255 {
             for y in y0..y1 {
                 for px in &mut pixels[y * stride + x0..y * stride + x1] {
-                    *px = (*px & 0x00ff_ffff) | 0xff00_0000;
+                    *px |= 0xff00_0000;
                 }
             }
         } else {
             let a = u32::from(alpha);
+            let a_shifted = a << 24;
             for y in y0..y1 {
                 for px in &mut pixels[y * stride + x0..y * stride + x1] {
                     let p = *px;
-                    let b = ((p & 0xff) * a + 127) / 255;
-                    let g = (((p >> 8) & 0xff) * a + 127) / 255;
-                    let r = (((p >> 16) & 0xff) * a + 127) / 255;
-                    *px = b | (g << 8) | (r << 16) | (a << 24);
+                    let bt = (p & 0xff) * a + 128;
+                    let b = (bt + (bt >> 8)) >> 8;
+                    let gt = ((p >> 8) & 0xff) * a + 128;
+                    let g = (gt + (gt >> 8)) >> 8;
+                    let rt = ((p >> 16) & 0xff) * a + 128;
+                    let r = (rt + (rt >> 8)) >> 8;
+                    *px = b | (g << 8) | (r << 16) | a_shifted;
                 }
             }
         }
@@ -2805,7 +2843,19 @@ fn measure_text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut stack = [0u16; 256];
+    let mut heap = Vec::new();
+    let mut len = 0usize;
+    let units: &[u16] = if text.len() <= stack.len() {
+        for unit in text.encode_utf16() {
+            stack[len] = unit;
+            len += 1;
+        }
+        &stack[..len]
+    } else {
+        heap.extend(text.encode_utf16());
+        &heap
+    };
     let mut size = SIZE::default();
     unsafe {
         let prev = SelectObject(dc, font);
@@ -3394,7 +3444,7 @@ fn paint_to_dc(hwnd: HWND, note: &mut Note, target: HDC, clip: RECT) {
                     right: sx1,
                     bottom: sy1,
                 };
-                let Some((dc, previous)) = scratch.begin(target, strip) else {
+                let Some((dc, previous)) = scratch.begin(target, strip, inner) else {
                     sy0 = sy1;
                     continue;
                 };

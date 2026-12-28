@@ -100,10 +100,10 @@ const BTN_HOVER: u32 = rgb(55, 55, 60);
 const BTN_PRESS: u32 = rgb(35, 35, 39);
 const BTN_BORDER: u32 = rgb(72, 72, 78);
 
-const ACCENT_BG: u32 = rgb(56, 122, 232);
-const ACCENT_HOVER: u32 = rgb(72, 138, 245);
-const ACCENT_PRESS: u32 = rgb(44, 102, 204);
-const ACCENT_BORDER: u32 = rgb(88, 152, 250);
+const ACCENT_BG: u32 = rgb(40, 106, 214);
+const ACCENT_HOVER: u32 = rgb(52, 120, 230);
+const ACCENT_PRESS: u32 = rgb(32, 88, 184);
+const ACCENT_BORDER: u32 = rgb(86, 148, 248);
 
 const DANGER_BG: u32 = rgb(196, 56, 62);
 const DANGER_HOVER: u32 = rgb(216, 72, 78);
@@ -115,8 +115,8 @@ const SEARCH_BORDER: u32 = rgb(68, 68, 74);
 const SEARCH_FOCUS: u32 = rgb(76, 139, 245);
 
 const TEXT_PRIMARY: u32 = rgb(238, 238, 242);
-const TEXT_MUTED: u32 = rgb(146, 146, 154);
-const TEXT_DIM: u32 = rgb(118, 118, 126);
+const TEXT_MUTED: u32 = rgb(162, 162, 172);
+const TEXT_DIM: u32 = rgb(138, 138, 148);
 
 const TAG_SEL_BG: u32 = rgb(27, 72, 118);
 const TAG_HOVER_BG: u32 = rgb(39, 39, 44);
@@ -522,6 +522,13 @@ struct CardPlacement {
     bottom: i32,
 }
 
+#[derive(Clone, Copy)]
+struct CachedPreviewLine {
+    start: u32,
+    end: u32,
+    ellipsis: bool,
+}
+
 #[derive(Default)]
 struct Layout {
     toolbar_rect: RECT,
@@ -540,6 +547,8 @@ struct Layout {
     grid_rect: RECT,
     cards: Vec<CardLayout>,
     card_placements: Vec<CardPlacement>,
+    preview_lines: Vec<CachedPreviewLine>,
+    preview_ranges: Vec<(u32, u32)>,
     grid_cols: usize,
     grid_pad_x: i32,
     grid_card_w: i32,
@@ -632,9 +641,33 @@ impl BackBuffer {
     }
 
     fn end(&self, target: HDC, width: i32, height: i32) {
-        if !self.dc.is_null() {
+        self.end_rect(
+            target,
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+        );
+    }
+
+    fn end_rect(&self, target: HDC, rect: RECT) {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if !self.dc.is_null() && w > 0 && h > 0 {
             unsafe {
-                BitBlt(target, 0, 0, width, height, self.dc, 0, 0, SRCCOPY);
+                BitBlt(
+                    target,
+                    rect.left,
+                    rect.top,
+                    w,
+                    h,
+                    self.dc,
+                    rect.left,
+                    rect.top,
+                    SRCCOPY,
+                );
             }
         }
     }
@@ -673,6 +706,8 @@ struct ManagerFonts {
     card_title: HFONT,
     card_body: HFONT,
     card_body_bold: HFONT,
+    card_body_h: i32,
+    card_body_bold_h: i32,
 }
 
 impl Default for ManagerFonts {
@@ -687,6 +722,8 @@ impl Default for ManagerFonts {
             card_title: null_mut(),
             card_body: null_mut(),
             card_body_bold: null_mut(),
+            card_body_h: 0,
+            card_body_bold_h: 0,
         }
     }
 }
@@ -702,19 +739,21 @@ impl ManagerFonts {
         self.ui_semibold = make_font(scale(14, dpi), 600);
         self.section = make_font(scale(11, dpi), 600);
         self.small = make_font(scale(12, dpi), 400);
-        self.pill = make_font(scale(12, dpi), 400);
+        self.pill = self.small;
         self.card_title = make_font(scale(17, dpi), 700);
         self.card_body = make_font(scale(14, dpi), 400);
         self.card_body_bold = make_font(scale(14, dpi), 700);
+        self.card_body_h = font_line_height(self.card_body, scale(16, dpi));
+        self.card_body_bold_h = font_line_height(self.card_body_bold, scale(16, dpi));
     }
 
     fn release(&mut self) {
+        self.pill = null_mut();
         for slot in [
             &mut self.ui,
             &mut self.ui_semibold,
             &mut self.section,
             &mut self.small,
-            &mut self.pill,
             &mut self.card_title,
             &mut self.card_body,
             &mut self.card_body_bold,
@@ -724,6 +763,47 @@ impl ManagerFonts {
                     DeleteObject(*slot);
                 }
                 *slot = null_mut();
+            }
+        }
+        self.card_body_h = 0;
+        self.card_body_bold_h = 0;
+    }
+}
+
+struct ControlFont {
+    dpi: u32,
+    weight: i32,
+    font: HFONT,
+}
+
+impl ControlFont {
+    fn new(weight: i32) -> Self {
+        Self {
+            dpi: 0,
+            weight,
+            font: null_mut(),
+        }
+    }
+
+    fn get(&mut self, dpi: u32) -> HFONT {
+        if self.dpi != dpi || self.font.is_null() {
+            if !self.font.is_null() {
+                unsafe {
+                    DeleteObject(self.font);
+                }
+            }
+            self.dpi = dpi;
+            self.font = make_font(scale(14, dpi), self.weight);
+        }
+        self.font
+    }
+}
+
+impl Drop for ControlFont {
+    fn drop(&mut self) {
+        if !self.font.is_null() {
+            unsafe {
+                DeleteObject(self.font);
             }
         }
     }
@@ -832,6 +912,11 @@ struct Manager {
     tracking_mouse: bool,
     dragging_scroll: Option<(i32, i32)>,
     drag_select: Option<MarqueeDrag>,
+    last_marquee_rect: Option<RECT>,
+    search_body_cache: BTreeMap<PathBuf, (Option<SystemTime>, Option<u64>, String)>,
+    wide_buf: Vec<u16>,
+    pill_buf: Vec<(RECT, String)>,
+    pill_ranges: Vec<(usize, usize)>,
     layout: Layout,
     buffer: BackBuffer,
     fonts: ManagerFonts,
@@ -867,6 +952,11 @@ impl Default for Manager {
             tracking_mouse: false,
             dragging_scroll: None,
             drag_select: None,
+            last_marquee_rect: None,
+            search_body_cache: BTreeMap::new(),
+            wide_buf: Vec::new(),
+            pill_buf: Vec::new(),
+            pill_ranges: Vec::new(),
             layout: Layout::default(),
             buffer: BackBuffer::default(),
             fonts: ManagerFonts::default(),
@@ -1181,14 +1271,16 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             return 0;
         }
         WM_MOUSELEAVE => {
-            with_manager(hwnd, |s| {
+            let dirty = with_manager(hwnd, |s| {
                 s.tracking_mouse = false;
-                if s.hover.take().is_some() {
-                    unsafe {
-                        InvalidateRect(hwnd, null(), 0);
-                    }
+                s.hover.take().map(|prev| target_rect(s, prev))
+            })
+            .flatten();
+            if let Some(rect) = dirty {
+                unsafe {
+                    InvalidateRect(hwnd, &rect, 0);
                 }
-            });
+            }
             return 0;
         }
         WM_LBUTTONDOWN => {
@@ -1569,6 +1661,14 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
         state.preview_lines = preview_lines;
         state.cached_preview_lines = preview_lines;
         state.notes = notes;
+        if state.query_text.is_empty() {
+            state.search_body_cache.clear();
+        } else {
+            let valid: BTreeSet<_> = state.notes.iter().map(|n| &n.path).collect();
+            state
+                .search_body_cache
+                .retain(|p, _| valid.contains(p) && !dirty_paths.contains(p));
+        }
         if let Some(path) = select_path {
             state.selected.clear();
             state.selected.insert(path);
@@ -1583,6 +1683,9 @@ fn refresh(hwnd: HWND, select_path: Option<PathBuf>) {
 
 fn apply_filter(state: &mut Manager) {
     state.query = search::parse_query(&state.query_text);
+    if !state.query.has_positives() {
+        state.search_body_cache.clear();
+    }
     state.visible.clear();
     state.scope_total = 0;
 
@@ -1661,6 +1764,18 @@ fn populate(hwnd: HWND) {
     }
 }
 
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 fn sort_visible(state: &mut Manager) {
     let sort = state.sort;
     let notes = &state.notes;
@@ -1669,15 +1784,152 @@ fn sort_visible(state: &mut Manager) {
         let nb = &notes[b];
         let ord = nb.pinned.cmp(&na.pinned).then_with(|| match sort {
             SortOrder::Recent => nb.modified.cmp(&na.modified),
-            SortOrder::NameAsc => na.title.to_lowercase().cmp(&nb.title.to_lowercase()),
-            SortOrder::NameDesc => nb.title.to_lowercase().cmp(&na.title.to_lowercase()),
+            SortOrder::NameAsc => cmp_ignore_case(&na.title, &nb.title),
+            SortOrder::NameDesc => cmp_ignore_case(&nb.title, &na.title),
             SortOrder::OpenFirst => nb
                 .open
                 .cmp(&na.open)
                 .then_with(|| nb.modified.cmp(&na.modified)),
         });
-        ord.then_with(|| na.title.to_lowercase().cmp(&nb.title.to_lowercase()))
+        ord.then_with(|| cmp_ignore_case(&na.title, &nb.title))
             .then_with(|| na.title.cmp(&nb.title))
+    });
+}
+
+fn union_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+fn inflate_rect(r: RECT, pad: i32) -> RECT {
+    RECT {
+        left: r.left - pad,
+        top: r.top - pad,
+        right: r.right + pad,
+        bottom: r.bottom + pad,
+    }
+}
+
+fn target_rect(state: &Manager, target: HitTarget) -> RECT {
+    let l = &state.layout;
+    let r = match target {
+        HitTarget::NewNoteBtn => l.new_note_btn,
+        HitTarget::NewTagBtn => l.new_tag_btn,
+        HitTarget::SearchClear => l.search_clear,
+        HitTarget::SettingsBtn => l.settings_btn,
+        HitTarget::SortBtn => l.sort_btn,
+        HitTarget::TagRow(idx) => l
+            .tag_rows
+            .iter()
+            .find(|&&(i, _)| i == idx)
+            .map_or(l.sidebar_list_rect, |&(_, rect)| rect),
+        HitTarget::CardPin(vis_idx) | HitTarget::Card(vis_idx) => l
+            .cards
+            .iter()
+            .find(|c| c.visible_idx == vis_idx)
+            .map_or(l.grid_rect, |c| c.rect),
+        HitTarget::GridScrollbar => l.grid_scroll_track,
+    };
+    inflate_rect(r, 4)
+}
+
+fn update_scroll_positions(hwnd: HWND) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let rect = client_rect(hwnd);
+    if rect.right <= 0 || rect.bottom <= 0 {
+        return;
+    }
+    let w = rect.right;
+    let s = |v| scale(v, dpi);
+    with_manager(hwnd, |state| {
+        let l = &mut state.layout;
+        let sidebar_w = l.sidebar_rect.right;
+        let row_h = s(30);
+        let row_gap = s(2);
+        let side_view_h = (l.sidebar_list_rect.bottom - l.sidebar_list_rect.top).max(0);
+        state.sidebar_scroll = state
+            .sidebar_scroll
+            .clamp(0, (l.sidebar_content_h - side_view_h).max(0));
+        l.tag_rows.clear();
+        for idx in 0..state.tag_rows.len() {
+            let y =
+                l.sidebar_list_rect.top + idx as i32 * (row_h + row_gap) - state.sidebar_scroll;
+            let row_rect = RECT {
+                left: s(8),
+                top: y,
+                right: sidebar_w - s(9),
+                bottom: y + row_h,
+            };
+            if row_rect.bottom > l.sidebar_list_rect.top && row_rect.top < l.sidebar_list_rect.bottom
+            {
+                l.tag_rows.push((idx, row_rect));
+            }
+        }
+
+        let grid_view_h = (l.grid_rect.bottom - l.grid_rect.top).max(0);
+        state.grid_scroll = state
+            .grid_scroll
+            .clamp(0, (l.grid_content_h - grid_view_h).max(0));
+        l.cards.clear();
+        for (vis_idx, placement) in l.card_placements.iter().enumerate() {
+            let x = l.grid_rect.left + l.grid_pad_x + placement.col as i32 * (l.grid_card_w + l.grid_gap);
+            let y = l.grid_rect.top + placement.top - state.grid_scroll;
+            let card_rect = RECT {
+                left: x,
+                top: y,
+                right: x + l.grid_card_w,
+                bottom: y + (placement.bottom - placement.top),
+            };
+            if card_rect.bottom > l.grid_rect.top && card_rect.top < l.grid_rect.bottom {
+                let pin_rect = RECT {
+                    left: card_rect.right - s(34),
+                    top: card_rect.top + s(8),
+                    right: card_rect.right - s(8),
+                    bottom: card_rect.top + s(34),
+                };
+                l.cards.push(CardLayout {
+                    visible_idx: vis_idx,
+                    rect: card_rect,
+                    pin_rect,
+                });
+            }
+        }
+
+        if l.grid_content_h > grid_view_h && grid_view_h > s(24) {
+            l.grid_scroll_track = RECT {
+                left: w - s(11),
+                top: l.grid_rect.top + s(4),
+                right: w - s(3),
+                bottom: l.grid_rect.bottom - s(4),
+            };
+            let track_h = l.grid_scroll_track.bottom - l.grid_scroll_track.top;
+            let thumb_h = ((track_h as i64 * grid_view_h as i64) / l.grid_content_h as i64)
+                .clamp(i64::from(s(24)), i64::from(track_h)) as i32;
+            let max_scroll = (l.grid_content_h - grid_view_h).max(1);
+            let thumb_y = l.grid_scroll_track.top
+                + ((track_h - thumb_h) as i64 * state.grid_scroll as i64 / max_scroll as i64)
+                    as i32;
+            l.grid_scroll_thumb = RECT {
+                left: w - s(9),
+                top: thumb_y,
+                right: w - s(4),
+                bottom: thumb_y + thumb_h,
+            };
+        } else {
+            l.grid_scroll_track = RECT::default();
+            l.grid_scroll_thumb = RECT::default();
+        }
+
+        if state.tracking_mouse && state.dragging_scroll.is_none() && state.drag_select.is_none() {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 } {
+                state.hover = hit_test(state, hwnd, pt.x, pt.y);
+            }
+        }
     });
 }
 
@@ -1838,6 +2090,9 @@ fn recompute_layout_for(state: &mut Manager, w: i32, h: i32, dpi: u32) -> RECT {
             preview_avail_w,
             state.preview_lines,
             dpi,
+            &mut l.preview_lines,
+            &mut l.preview_ranges,
+            &mut state.wide_buf,
         );
         let (placements, total_grid_h) = place_masonry_cards(&heights, cols, pad_top, gap, pad_bottom);
 
@@ -2105,9 +2360,19 @@ fn on_drag_scroll_timer(hwnd: HWND) {
     })
     .unwrap_or(false);
     if changed {
-        recompute_layout(hwnd);
-        unsafe {
-            InvalidateRect(hwnd, null(), 0);
+        update_scroll_positions(hwnd);
+        let dirty = with_manager(hwnd, |state| {
+            let l = &state.layout;
+            union_rect(l.grid_rect, l.status_rect)
+        });
+        if let Some(rect) = dirty {
+            unsafe {
+                InvalidateRect(hwnd, &rect, 0);
+            }
+        } else {
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
     }
 }
@@ -2115,7 +2380,13 @@ fn on_drag_scroll_timer(hwnd: HWND) {
 fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let threshold = scale(4, dpi).max(4);
-    let handled_drag = with_manager(hwnd, |state| {
+    enum MoveAction {
+        None,
+        ScrollGrid,
+        Marquee { dirty: RECT },
+        Hover(RECT),
+    }
+    let action = with_manager(hwnd, |state| {
         if !state.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2135,10 +2406,13 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             let grid_view_h = (state.layout.grid_rect.bottom - state.layout.grid_rect.top).max(0);
             let max_scroll = (state.layout.grid_content_h - grid_view_h).max(0);
             let dy = y - start_y;
-            state.grid_scroll =
-                (start_scroll + (dy as i64 * max_scroll as i64 / track_h as i64) as i32)
-                    .clamp(0, max_scroll);
-            return true;
+            let next = (start_scroll + (dy as i64 * max_scroll as i64 / track_h as i64) as i32)
+                .clamp(0, max_scroll);
+            if next != state.grid_scroll {
+                state.grid_scroll = next;
+                return MoveAction::ScrollGrid;
+            }
+            return MoveAction::None;
         }
         if state.drag_select.is_some() {
             let grid_rect = state.layout.grid_rect;
@@ -2163,32 +2437,73 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                     drag.cur_y = (y - grid_rect.top + state.grid_scroll).clamp(0, max_y);
                     update_drag_scroll_timer(hwnd, drag, grid_rect, y);
                 } else {
-                    return false;
+                    return MoveAction::None;
                 }
             }
-            if became_active {
-                state.pressed = None;
-                state.hover = None;
+            let mut dirty = state.drag_select.as_ref().map_or(grid_rect, |d| {
+                inflate_rect(marquee_client_rect(&state.layout, state.grid_scroll, d), 2)
+            });
+            if let Some(prev_m) = state.last_marquee_rect {
+                dirty = union_rect(dirty, inflate_rect(prev_m, 2));
             }
+            if became_active {
+                if let Some(p) = state.pressed.take() {
+                    dirty = union_rect(dirty, target_rect(state, p));
+                }
+                if let Some(h) = state.hover.take() {
+                    dirty = union_rect(dirty, target_rect(state, h));
+                }
+            }
+            let prev_sel = state.selected.clone();
             apply_drag_selection(state);
-            return true;
+            if state.selected != prev_sel {
+                dirty = union_rect(dirty, state.layout.status_rect);
+                for card in &state.layout.cards {
+                    let path = &state.notes[state.visible[card.visible_idx]].path;
+                    if prev_sel.contains(path) != state.selected.contains(path) {
+                        dirty = union_rect(dirty, inflate_rect(card.rect, 4));
+                    }
+                }
+            }
+            return MoveAction::Marquee { dirty };
         }
         let next_hover = hit_test(state, hwnd, x, y);
         if next_hover != state.hover {
-            state.hover = next_hover;
-            unsafe {
-                InvalidateRect(hwnd, null(), 0);
+            let prev_hover = std::mem::replace(&mut state.hover, next_hover);
+            let mut dirty = None;
+            if let Some(prev) = prev_hover {
+                dirty = Some(target_rect(state, prev));
+            }
+            if let Some(next) = next_hover {
+                let nr = target_rect(state, next);
+                dirty = Some(match dirty {
+                    Some(d) => union_rect(d, nr),
+                    None => nr,
+                });
+            }
+            if let Some(r) = dirty {
+                return MoveAction::Hover(r);
             }
         }
-        false
+        MoveAction::None
     })
-    .unwrap_or(false);
+    .unwrap_or(MoveAction::None);
 
-    if handled_drag {
-        recompute_layout(hwnd);
-        unsafe {
-            InvalidateRect(hwnd, null(), 0);
+    match action {
+        MoveAction::None => (),
+        MoveAction::ScrollGrid => {
+            update_scroll_positions(hwnd);
+            if let Some(dirty) = with_manager(hwnd, |s| {
+                union_rect(s.layout.grid_rect, s.layout.grid_scroll_track)
+            }) {
+                unsafe {
+                    InvalidateRect(hwnd, &dirty, 0);
+                }
+            }
         }
+        MoveAction::Marquee { dirty } | MoveAction::Hover(dirty) => unsafe {
+            InvalidateRect(hwnd, &dirty, 0);
+        },
     }
 }
 
@@ -2289,9 +2604,13 @@ fn on_left_down(hwnd: HWND, x: i32, y: i32) {
     .unwrap_or((false, DownFocus::Manager));
 
     if drag_started {
-        recompute_layout(hwnd);
-        unsafe {
-            InvalidateRect(hwnd, null(), 0);
+        update_scroll_positions(hwnd);
+        if let Some(dirty) = with_manager(hwnd, |s| {
+            union_rect(s.layout.grid_rect, s.layout.status_rect)
+        }) {
+            unsafe {
+                InvalidateRect(hwnd, &dirty, 0);
+            }
         }
     }
     match down_focus {
@@ -2400,9 +2719,20 @@ fn on_left_up(hwnd: HWND, x: i32, y: i32) {
 
     match action {
         Pending::None => {
-            recompute_layout(hwnd);
-            unsafe {
-                InvalidateRect(hwnd, null(), 0);
+            if let Some(dirty) = with_manager(hwnd, |s| {
+                let mut d = s
+                    .last_marquee_rect
+                    .take()
+                    .map(|r| inflate_rect(r, 2));
+                if s.hover.is_some() {
+                    let hr = target_rect(s, s.hover.unwrap());
+                    d = Some(d.map_or(hr, |cur| union_rect(cur, hr)));
+                }
+                d.unwrap_or_else(|| union_rect(s.layout.grid_rect, s.layout.status_rect))
+            }) {
+                unsafe {
+                    InvalidateRect(hwnd, &dirty, 0);
+                }
             }
         }
         Pending::NewNote => create_new_note(hwnd),
@@ -2568,7 +2898,7 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
 fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let step = scale(42, dpi) * (-delta) / 120;
-    let changed = with_manager(hwnd, |state| {
+    let (scroll_changed, dirty_rect) = with_manager(hwnd, |state| {
         let pt = POINT { x, y };
         if unsafe { PtInRect(&state.layout.sidebar_rect, pt) != 0 } {
             let view_h =
@@ -2577,7 +2907,7 @@ fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
             let next = (state.sidebar_scroll + step).clamp(0, max_scroll);
             if next != state.sidebar_scroll {
                 state.sidebar_scroll = next;
-                return true;
+                return (true, state.layout.sidebar_list_rect);
             }
         } else {
             let view_h = (state.layout.grid_rect.bottom - state.layout.grid_rect.top).max(0);
@@ -2585,17 +2915,18 @@ fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
             let next = (state.grid_scroll + step).clamp(0, max_scroll);
             if next != state.grid_scroll {
                 state.grid_scroll = next;
-                return true;
+                let dirty = union_rect(state.layout.grid_rect, state.layout.grid_scroll_track);
+                return (true, dirty);
             }
         }
-        false
+        (false, RECT::default())
     })
-    .unwrap_or(false);
+    .unwrap_or((false, RECT::default()));
 
-    if changed {
-        recompute_layout(hwnd);
+    if scroll_changed {
+        update_scroll_positions(hwnd);
         unsafe {
-            InvalidateRect(hwnd, null(), 0);
+            InvalidateRect(hwnd, &dirty_rect, 0);
         }
     }
 }
@@ -3252,6 +3583,7 @@ fn prepare_card_search(
     card: &CardLayout,
     query: &SearchQuery,
     dpi: u32,
+    search_body_cache: &mut BTreeMap<PathBuf, (Option<SystemTime>, Option<u64>, String)>,
     load_note_text: &mut impl FnMut(&NoteEntry) -> Option<String>,
 ) -> PreparedCardSearch {
     let s = |v| scale(v, dpi);
@@ -3295,12 +3627,28 @@ fn prepare_card_search(
         };
     }
 
-    let display_body = if let Some(raw) = load_note_text(note) {
-        search::extract_searchable_body(&raw)
-    } else if !note.preview.is_empty() && search::has_body_match(&search::build_folded_from_parts("", &note.preview), query) {
-        note.preview.clone()
+    let cached_body = search_body_cache
+        .get(&note.path)
+        .filter(|(mod_t, rev, _)| *mod_t == note.modified && *rev == note.live_rev)
+        .map(|(_, _, body)| body.as_str());
+    let loaded_body;
+    let display_body: &str = if let Some(cached) = cached_body {
+        cached
     } else {
-        search::split_folded(&note.folded).1.to_owned()
+        loaded_body = if let Some(raw) = load_note_text(note) {
+            search::extract_searchable_body(&raw)
+        } else if !note.preview.is_empty()
+            && search::has_body_match(&search::build_folded_from_parts("", &note.preview), query)
+        {
+            note.preview.clone()
+        } else {
+            search::split_folded(&note.folded).1.to_owned()
+        };
+        search_body_cache.insert(
+            note.path.clone(),
+            (note.modified, note.live_rev, loaded_body.clone()),
+        );
+        &loaded_body
     };
 
     let snip_left = card.rect.left + pad_x;
@@ -3311,7 +3659,7 @@ fn prepare_card_search(
     let line_h = s(19).max(1);
     let max_lines = ((snip_bottom - snip_top) / line_h).clamp(1, 3) as usize;
 
-    let Some(snippet) = search::build_body_snippet(&display_body, query, avail_w, max_lines, |chunk| {
+    let Some(snippet) = search::build_body_snippet(display_body, query, avail_w, max_lines, |chunk| {
         measure_text(dc, fonts.card_body_bold, chunk)
     }) else {
         return PreparedCardSearch {
@@ -3423,6 +3771,7 @@ fn paint_manager(hwnd: HWND) {
             target,
             width,
             height,
+            paint.rcPaint,
             dpi,
             state.search_focused || search_focused,
             search_has_text,
@@ -3464,6 +3813,12 @@ fn render_manager(
         target,
         width,
         height,
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
         dpi,
         search_focused,
         search_has_text,
@@ -3477,16 +3832,36 @@ fn render_manager(
     );
 }
 
+fn intersect_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
 fn render_manager_with_loader(
     state: &mut Manager,
     target: HDC,
     width: i32,
     height: i32,
+    raw_clip: RECT,
     dpi: u32,
     search_focused: bool,
     search_has_text: bool,
     load_note_text: &mut impl FnMut(&NoteEntry) -> Option<String>,
 ) {
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    let clip = intersect_rect(raw_clip, full);
+    if clip.left >= clip.right || clip.top >= clip.bottom {
+        return;
+    }
     let s = |v| scale(v, dpi);
     state.fonts.ensure(dpi);
     let Some(dc) = state.buffer.begin(target, width, height) else {
@@ -3499,6 +3874,9 @@ fn render_manager_with_loader(
             .cards
             .iter()
             .map(|card| {
+                if !rects_intersect(inflate_rect(card.rect, 4), clip) {
+                    return None;
+                }
                 let note = &state.notes[state.visible[card.visible_idx]];
                 Some(prepare_card_search(
                     dc,
@@ -3507,6 +3885,7 @@ fn render_manager_with_loader(
                     card,
                     &state.query,
                     dpi,
+                    &mut state.search_body_cache,
                     load_note_text,
                 ))
             })
@@ -3515,50 +3894,64 @@ fn render_manager_with_loader(
         Vec::new()
     };
 
+    state.pill_buf.clear();
+    state.pill_ranges.clear();
+    state.pill_ranges.resize(state.layout.cards.len(), (0, 0));
+
         // Phase 1: Anti-aliased pixel fills, borders, cards, pills, and dividers.
         {
+            let prev_pill_font = unsafe { SelectObject(dc, state.fonts.pill) };
             let pixels = state.buffer.pixels();
             let l = &state.layout;
-            fill_rect_px(pixels, width, height, l.toolbar_rect, BG_TOOLBAR);
-            fill_rect_px(pixels, width, height, l.sidebar_rect, BG_SIDEBAR);
-            fill_rect_px(pixels, width, height, l.main_rect, BG_CANVAS);
-            fill_rect_px(pixels, width, height, l.status_rect, BG_STATUS);
+            fill_rect_px(pixels, width, height, intersect_rect(l.toolbar_rect, clip), BG_TOOLBAR);
+            fill_rect_px(pixels, width, height, intersect_rect(l.sidebar_rect, clip), BG_SIDEBAR);
+            fill_rect_px(pixels, width, height, intersect_rect(l.main_rect, clip), BG_CANVAS);
+            fill_rect_px(pixels, width, height, intersect_rect(l.status_rect, clip), BG_STATUS);
 
             // Structural 1px dividers
             fill_rect_px(
                 pixels,
                 width,
                 height,
-                RECT {
-                    left: 0,
-                    top: l.toolbar_rect.bottom,
-                    right: width,
-                    bottom: l.toolbar_rect.bottom + 1,
-                },
+                intersect_rect(
+                    RECT {
+                        left: 0,
+                        top: l.toolbar_rect.bottom,
+                        right: width,
+                        bottom: l.toolbar_rect.bottom + 1,
+                    },
+                    clip,
+                ),
                 BORDER_SUBTLE,
             );
             fill_rect_px(
                 pixels,
                 width,
                 height,
-                RECT {
-                    left: l.sidebar_rect.right,
-                    top: l.sidebar_rect.top,
-                    right: l.sidebar_rect.right + 1,
-                    bottom: l.sidebar_rect.bottom,
-                },
+                intersect_rect(
+                    RECT {
+                        left: l.sidebar_rect.right,
+                        top: l.sidebar_rect.top,
+                        right: l.sidebar_rect.right + 1,
+                        bottom: l.sidebar_rect.bottom,
+                    },
+                    clip,
+                ),
                 BORDER_SUBTLE,
             );
             fill_rect_px(
                 pixels,
                 width,
                 height,
-                RECT {
-                    left: l.main_rect.left,
-                    top: l.status_rect.top - 1,
-                    right: width,
-                    bottom: l.status_rect.top,
-                },
+                intersect_rect(
+                    RECT {
+                        left: l.main_rect.left,
+                        top: l.status_rect.top - 1,
+                        right: width,
+                        bottom: l.status_rect.top,
+                    },
+                    clip,
+                ),
                 BORDER_SUBTLE,
             );
 
@@ -3573,70 +3966,80 @@ fn render_manager_with_loader(
                 }
             };
             let radius = s(5) as f32;
-            fill_round_rect_px(
-                pixels,
-                width,
-                height,
-                None,
-                l.new_note_btn,
-                radius,
-                btn_bg(HitTarget::NewNoteBtn),
-                Some((BTN_BORDER, 1.0)),
-            );
-            fill_round_rect_px(
-                pixels,
-                width,
-                height,
-                None,
-                l.new_tag_btn,
-                radius,
-                btn_bg(HitTarget::NewTagBtn),
-                Some((BTN_BORDER, 1.0)),
-            );
-            let search_border = if search_focused {
-                SEARCH_FOCUS
-            } else {
-                SEARCH_BORDER
-            };
-            fill_round_rect_px(
-                pixels,
-                width,
-                height,
-                None,
-                l.search_box,
-                radius,
-                SEARCH_BG,
-                Some((search_border, if search_focused { 1.5 } else { 1.0 })),
-            );
-            fill_rect_px(
-                pixels,
-                width,
-                height,
-                RECT {
-                    left: l.search_clear.left,
-                    top: l.search_box.top + s(4),
-                    right: l.search_clear.left + 1,
-                    bottom: l.search_box.bottom - s(4),
-                },
-                BORDER_SUBTLE,
-            );
-            if search_has_text && state.hover == Some(HitTarget::SearchClear) {
-                let r = RECT {
-                    left: l.search_clear.left + s(4),
-                    top: l.search_clear.top + s(4),
-                    right: l.search_clear.right - s(4),
-                    bottom: l.search_clear.bottom - s(4),
-                };
-                fill_round_rect_px(pixels, width, height, None, r, s(4) as f32, BTN_HOVER, None);
+            if rects_intersect(inflate_rect(l.new_note_btn, 2), clip) {
+                fill_round_rect_px(
+                    pixels,
+                    width,
+                    height,
+                    Some(clip),
+                    l.new_note_btn,
+                    radius,
+                    btn_bg(HitTarget::NewNoteBtn),
+                    Some((BTN_BORDER, 1.0)),
+                );
             }
-            if state.hover == Some(HitTarget::SettingsBtn)
-                || state.pressed == Some(HitTarget::SettingsBtn)
+            if rects_intersect(inflate_rect(l.new_tag_btn, 2), clip) {
+                fill_round_rect_px(
+                    pixels,
+                    width,
+                    height,
+                    Some(clip),
+                    l.new_tag_btn,
+                    radius,
+                    btn_bg(HitTarget::NewTagBtn),
+                    Some((BTN_BORDER, 1.0)),
+                );
+            }
+            if rects_intersect(inflate_rect(l.search_box, 2), clip) {
+                let search_border = if search_focused {
+                    SEARCH_FOCUS
+                } else {
+                    SEARCH_BORDER
+                };
+                fill_round_rect_px(
+                    pixels,
+                    width,
+                    height,
+                    Some(clip),
+                    l.search_box,
+                    radius,
+                    SEARCH_BG,
+                    Some((search_border, if search_focused { 1.5 } else { 1.0 })),
+                );
+                fill_rect_px(
+                    pixels,
+                    width,
+                    height,
+                    intersect_rect(
+                        RECT {
+                            left: l.search_clear.left,
+                            top: l.search_box.top + s(4),
+                            right: l.search_clear.left + 1,
+                            bottom: l.search_box.bottom - s(4),
+                        },
+                        clip,
+                    ),
+                    BORDER_SUBTLE,
+                );
+                if search_has_text && state.hover == Some(HitTarget::SearchClear) {
+                    let r = RECT {
+                        left: l.search_clear.left + s(4),
+                        top: l.search_clear.top + s(4),
+                        right: l.search_clear.right - s(4),
+                        bottom: l.search_clear.bottom - s(4),
+                    };
+                    fill_round_rect_px(pixels, width, height, Some(clip), r, s(4) as f32, BTN_HOVER, None);
+                }
+            }
+            if (state.hover == Some(HitTarget::SettingsBtn)
+                || state.pressed == Some(HitTarget::SettingsBtn))
+                && rects_intersect(inflate_rect(l.settings_btn, 2), clip)
             {
                 fill_round_rect_px(
                     pixels,
                     width,
                     height,
-                    None,
+                    Some(clip),
                     l.settings_btn,
                     radius,
                     btn_bg(HitTarget::SettingsBtn),
@@ -3645,13 +4048,14 @@ fn render_manager_with_loader(
             }
 
             // Sort dropdown pill on hover
-            if state.hover == Some(HitTarget::SortBtn) || state.pressed == Some(HitTarget::SortBtn)
+            if (state.hover == Some(HitTarget::SortBtn) || state.pressed == Some(HitTarget::SortBtn))
+                && rects_intersect(inflate_rect(l.sort_btn, 2), clip)
             {
                 fill_round_rect_px(
                     pixels,
                     width,
                     height,
-                    None,
+                    Some(clip),
                     l.sort_btn,
                     s(4) as f32,
                     BTN_HOVER,
@@ -3660,179 +4064,204 @@ fn render_manager_with_loader(
             }
 
             // Sidebar tag rows
-            for &(idx, row_rect) in &l.tag_rows {
-                let selected = state.tag_rows[idx].filter == state.active_tag;
-                let hovered = state.hover == Some(HitTarget::TagRow(idx));
-                if selected {
-                    fill_round_rect_px(
-                        pixels,
-                        width,
-                        height,
-                        Some(l.sidebar_list_rect),
-                        row_rect,
-                        s(4) as f32,
-                        TAG_SEL_BG,
-                        None,
-                    );
-                } else if hovered {
-                    fill_round_rect_px(
-                        pixels,
-                        width,
-                        height,
-                        Some(l.sidebar_list_rect),
-                        row_rect,
-                        s(4) as f32,
-                        TAG_HOVER_BG,
-                        None,
-                    );
-                }
-            }
-
-            // Note cards
-            for (card_slot, card) in l.cards.iter().enumerate() {
-                let note = &state.notes[state.visible[card.visible_idx]];
-                let is_selected = state.selected.contains(&note.path);
-                let is_hovered = matches!(
-                    state.hover,
-                    Some(HitTarget::Card(i)) | Some(HitTarget::CardPin(i)) if i == card.visible_idx
-                );
-                let palette = Palette::custom(note.color);
-                let dark_card = is_dark(palette.paper);
-                let border = if is_selected {
-                    Some((CARD_SEL_RING, 2.2))
-                } else if is_hovered {
-                    Some((
-                        if dark_card {
-                            mix_color(palette.paper, rgb(255, 255, 255), 88)
-                        } else {
-                            mix_color(palette.paper, rgb(255, 255, 255), 110)
-                        },
-                        1.5,
-                    ))
-                } else {
-                    Some((
-                        if dark_card {
-                            mix_color(palette.paper, rgb(255, 255, 255), 26)
-                        } else {
-                            mix_color(palette.paper, rgb(0, 0, 0), 28)
-                        },
-                        1.0,
-                    ))
-                };
-                fill_round_rect_px(
-                    pixels,
-                    width,
-                    height,
-                    Some(l.grid_rect),
-                    card.rect,
-                    s(7) as f32,
-                    palette.paper,
-                    border,
-                );
-
-                // Hover background for pin button
-                if state.hover == Some(HitTarget::CardPin(card.visible_idx)) {
-                    let pin_bg = if dark_card {
-                        mix_color(palette.paper, rgb(255, 255, 255), 34)
-                    } else {
-                        mix_color(palette.paper, rgb(0, 0, 0), 26)
-                    };
-                    fill_round_rect_px(
-                        pixels,
-                        width,
-                        height,
-                        Some(l.grid_rect),
-                        card.pin_rect,
-                        s(4) as f32,
-                        pin_bg,
-                        None,
-                    );
-                }
-
-                // Tag pill backgrounds inside the card
-                let pill_bg = if dark_card {
-                    mix_color(palette.paper, rgb(255, 255, 255), 36)
-                } else {
-                    mix_color(palette.paper, rgb(0, 0, 0), 28)
-                };
-                let pill_y = card.rect.top + s(38);
-                let pill_h = s(22);
-                let ts_w = s(56);
-                let pills_max_x = card.rect.right - s(14) - ts_w - s(6);
-                let mut px = card.rect.left + s(14);
-                let pill_labels = card_pill_labels(note);
-                for (pill_idx, label) in pill_labels.iter().enumerate() {
-                    let text_w = measure_text(dc, state.fonts.pill, label);
-                    let pw = text_w + s(14);
-                    if px + pw > pills_max_x {
-                        if pill_idx > 0 {
-                            let rem = format!("+{}", pill_labels.len() - pill_idx);
-                            let rw = measure_text(dc, state.fonts.pill, &rem) + s(12);
-                            if px + rw <= pills_max_x + s(12) {
-                                fill_round_rect_px(
-                                    pixels,
-                                    width,
-                                    height,
-                                    Some(l.grid_rect),
-                                    RECT {
-                                        left: px,
-                                        top: pill_y,
-                                        right: px + rw,
-                                        bottom: pill_y + pill_h,
-                                    },
-                                    s(4) as f32,
-                                    pill_bg,
-                                    None,
-                                );
-                            }
-                        }
-                        break;
+            let side_clip = intersect_rect(l.sidebar_list_rect, clip);
+            if side_clip.left < side_clip.right && side_clip.top < side_clip.bottom {
+                for &(idx, row_rect) in &l.tag_rows {
+                    if !rects_intersect(row_rect, side_clip) {
+                        continue;
                     }
-                    fill_round_rect_px(
-                        pixels,
-                        width,
-                        height,
-                        Some(l.grid_rect),
-                        RECT {
-                            left: px,
-                            top: pill_y,
-                            right: px + pw,
-                            bottom: pill_y + pill_h,
-                        },
-                        s(4) as f32,
-                        pill_bg,
-                        None,
-                    );
-                    px += pw + s(6);
-                }
-
-                // Translucent search match highlights behind title and body snippet runs
-                if let Some(Some(prep)) = prepared_cards.get(card_slot) {
-                    let (tr, tg, tb, ta) = highlight_tint(palette.paper);
-                    let hl_radius = s(3) as f32;
-                    for &hr in prep
-                        .title_highlights
-                        .iter()
-                        .chain(prep.snippet_highlights.iter())
-                    {
-                        tint_round_rect_px(
+                    let selected = state.tag_rows[idx].filter == state.active_tag;
+                    let hovered = state.hover == Some(HitTarget::TagRow(idx));
+                    if selected {
+                        fill_round_rect_px(
                             pixels,
                             width,
                             height,
-                            Some(l.grid_rect),
-                            hr,
-                            hl_radius,
-                            tr,
-                            tg,
-                            tb,
-                            ta,
+                            Some(side_clip),
+                            row_rect,
+                            s(4) as f32,
+                            TAG_SEL_BG,
+                            None,
+                        );
+                    } else if hovered {
+                        fill_round_rect_px(
+                            pixels,
+                            width,
+                            height,
+                            Some(side_clip),
+                            row_rect,
+                            s(4) as f32,
+                            TAG_HOVER_BG,
+                            None,
                         );
                     }
                 }
             }
 
+            // Note cards
+            let grid_clip = intersect_rect(l.grid_rect, clip);
+            if grid_clip.left < grid_clip.right && grid_clip.top < grid_clip.bottom {
+                for (card_slot, card) in l.cards.iter().enumerate() {
+                    if !rects_intersect(inflate_rect(card.rect, 3), grid_clip) {
+                        continue;
+                    }
+                    let note = &state.notes[state.visible[card.visible_idx]];
+                    let is_selected = state.selected.contains(&note.path);
+                    let is_hovered = matches!(
+                        state.hover,
+                        Some(HitTarget::Card(i)) | Some(HitTarget::CardPin(i)) if i == card.visible_idx
+                    );
+                    let palette = Palette::custom(note.color);
+                    let dark_card = is_dark(palette.paper);
+                    let border = if is_selected {
+                        Some((CARD_SEL_RING, 2.2))
+                    } else if is_hovered {
+                        Some((
+                            if dark_card {
+                                mix_color(palette.paper, rgb(255, 255, 255), 104)
+                            } else {
+                                mix_color(palette.paper, rgb(255, 255, 255), 110)
+                            },
+                            1.5,
+                        ))
+                    } else {
+                        Some((
+                            if dark_card {
+                                mix_color(palette.paper, rgb(255, 255, 255), 42)
+                            } else {
+                                mix_color(palette.paper, rgb(0, 0, 0), 28)
+                            },
+                            1.0,
+                        ))
+                    };
+                    fill_round_rect_px(
+                        pixels,
+                        width,
+                        height,
+                        Some(grid_clip),
+                        card.rect,
+                        s(7) as f32,
+                        palette.paper,
+                        border,
+                    );
+
+                    // Hover background for pin button
+                    if state.hover == Some(HitTarget::CardPin(card.visible_idx)) {
+                        let pin_bg = if dark_card {
+                            mix_color(palette.paper, rgb(255, 255, 255), 38)
+                        } else {
+                            mix_color(palette.paper, rgb(0, 0, 0), 26)
+                        };
+                        fill_round_rect_px(
+                            pixels,
+                            width,
+                            height,
+                            Some(grid_clip),
+                            card.pin_rect,
+                            s(4) as f32,
+                            pin_bg,
+                            None,
+                        );
+                    }
+
+                    // Tag pill backgrounds inside the card (computed once, reused in Phase 2)
+                    let pill_bg = if dark_card {
+                        mix_color(palette.paper, rgb(255, 255, 255), 38)
+                    } else {
+                        mix_color(palette.paper, rgb(0, 0, 0), 28)
+                    };
+                    let pill_y = card.rect.top + s(38);
+                    let pill_h = s(22);
+                    let ts_w = s(56);
+                    let pills_max_x = card.rect.right - s(14) - ts_w - s(6);
+                    let mut px = card.rect.left + s(14);
+                    let start = state.pill_buf.len();
+                    let pill_count = if note.tags.is_empty() { 1 } else { note.tags.len() };
+                    for pill_idx in 0..pill_count {
+                        let label = if note.tags.is_empty() {
+                            "#untagged".to_owned()
+                        } else {
+                            format!("#{}", note.tags[pill_idx])
+                        };
+                        let text_w = measure_selected_text(dc, &mut state.wide_buf, &label);
+                        let pw = text_w + s(14);
+                        if px + pw > pills_max_x {
+                            if pill_idx > 0 {
+                                let rem = format!("+{}", pill_count - pill_idx);
+                                let rw = measure_selected_text(dc, &mut state.wide_buf, &rem) + s(12);
+                                if px + rw <= pills_max_x + s(12) {
+                                    let pr = RECT {
+                                        left: px,
+                                        top: pill_y,
+                                        right: px + rw,
+                                        bottom: pill_y + pill_h,
+                                    };
+                                    fill_round_rect_px(
+                                        pixels,
+                                        width,
+                                        height,
+                                        Some(grid_clip),
+                                        pr,
+                                        s(4) as f32,
+                                        pill_bg,
+                                        None,
+                                    );
+                                    state.pill_buf.push((pr, rem));
+                                }
+                            }
+                            break;
+                        }
+                        let pr = RECT {
+                            left: px,
+                            top: pill_y,
+                            right: px + pw,
+                            bottom: pill_y + pill_h,
+                        };
+                        fill_round_rect_px(
+                            pixels,
+                            width,
+                            height,
+                            Some(grid_clip),
+                            pr,
+                            s(4) as f32,
+                            pill_bg,
+                            None,
+                        );
+                        state.pill_buf.push((pr, label));
+                        px += pw + s(6);
+                    }
+                    state.pill_ranges[card_slot] = (start, state.pill_buf.len());
+
+                    // Translucent search match highlights behind title and body snippet runs
+                    if let Some(Some(prep)) = prepared_cards.get(card_slot) {
+                        let (tr, tg, tb, ta) = highlight_tint(palette.paper);
+                        let hl_radius = s(3) as f32;
+                        for &hr in prep
+                            .title_highlights
+                            .iter()
+                            .chain(prep.snippet_highlights.iter())
+                        {
+                            tint_round_rect_px(
+                                pixels,
+                                width,
+                                height,
+                                Some(grid_clip),
+                                hr,
+                                hl_radius,
+                                tr,
+                                tg,
+                                tb,
+                                ta,
+                            );
+                        }
+                    }
+                }
+            }
+
             // Grid scrollbar thumb
-            if l.grid_scroll_thumb.bottom > l.grid_scroll_thumb.top {
+            if l.grid_scroll_thumb.bottom > l.grid_scroll_thumb.top
+                && rects_intersect(l.grid_scroll_thumb, clip)
+            {
                 let thumb_color = if state.dragging_scroll.is_some()
                     || state.hover == Some(HitTarget::GridScrollbar)
                 {
@@ -3844,7 +4273,7 @@ fn render_manager_with_loader(
                     pixels,
                     width,
                     height,
-                    None,
+                    Some(clip),
                     l.grid_scroll_thumb,
                     s(3) as f32,
                     thumb_color,
@@ -3853,7 +4282,12 @@ fn render_manager_with_loader(
             }
 
             // Bottom-right resize grip dots (3x2 staircase matching vision.png)
-            draw_resize_dots(pixels, width, height, l.resize_grip, dpi);
+            if rects_intersect(l.resize_grip, clip) {
+                draw_resize_dots(pixels, width, height, l.resize_grip, dpi);
+            }
+            unsafe {
+                SelectObject(dc, prev_pill_font);
+            }
         }
 
         // Phase 2: ClearType text and antialiased Segoe Fluent/MDL2 icons.
@@ -3976,25 +4410,29 @@ fn render_manager_with_loader(
         );
 
         // Sidebar tag rows
-        {
+        let side_clip = intersect_rect(l.sidebar_list_rect, clip);
+        if side_clip.left < side_clip.right && side_clip.top < side_clip.bottom {
             let side_saved = unsafe { SaveDC(dc) };
             unsafe {
                 IntersectClipRect(
                     dc,
-                    l.sidebar_list_rect.left,
-                    l.sidebar_list_rect.top,
-                    l.sidebar_list_rect.right,
-                    l.sidebar_list_rect.bottom,
+                    side_clip.left,
+                    side_clip.top,
+                    side_clip.right,
+                    side_clip.bottom,
                 );
             }
             for &(idx, row_rect) in &l.tag_rows {
+                if !rects_intersect(row_rect, side_clip) {
+                    continue;
+                }
                 let row = &state.tag_rows[idx];
                 let selected = row.filter == state.active_tag;
                 let zero = row.count == 0;
                 let hash_color = if selected {
                     TAG_SEL_MUTED
                 } else if zero {
-                    rgb(78, 78, 86)
+                    rgb(108, 108, 118)
                 } else {
                     TEXT_MUTED
                 };
@@ -4012,7 +4450,7 @@ fn render_manager_with_loader(
                 let count_color = if selected {
                     TAG_SEL_MUTED
                 } else if zero {
-                    rgb(84, 84, 92)
+                    rgb(114, 114, 124)
                 } else {
                     TEXT_DIM
                 };
@@ -4120,15 +4558,16 @@ fn render_manager_with_loader(
         );
 
         // Card grid contents
-        {
+        let grid_clip = intersect_rect(l.grid_rect, clip);
+        if grid_clip.left < grid_clip.right && grid_clip.top < grid_clip.bottom {
             let grid_saved = unsafe { SaveDC(dc) };
             unsafe {
                 IntersectClipRect(
                     dc,
-                    l.grid_rect.left,
-                    l.grid_rect.top,
-                    l.grid_rect.right,
-                    l.grid_rect.bottom,
+                    grid_clip.left,
+                    grid_clip.top,
+                    grid_clip.right,
+                    grid_clip.bottom,
                 );
             }
             if state.visible.is_empty() {
@@ -4148,6 +4587,9 @@ fn render_manager_with_loader(
                 );
             }
             for (card_slot, card) in l.cards.iter().enumerate() {
+                if !rects_intersect(inflate_rect(card.rect, 3), grid_clip) {
+                    continue;
+                }
                 let note = &state.notes[state.visible[card.visible_idx]];
                 let palette = Palette::custom(note.color);
                 let pad_x = s(14);
@@ -4196,53 +4638,21 @@ fn render_manager_with_loader(
                         .draw(dc, '\u{E718}', card.pin_rect, 14, dpi, palette.muted);
                 }
 
-                // Card Tag pills + Timestamp
+                // Card Tag pills + Timestamp (reusing geometry measured in Phase 1)
                 let pill_y = card.rect.top + s(38);
                 let pill_h = s(22);
                 let ts_w = s(56);
-                let pills_max_x = card.rect.right - pad_x - ts_w - s(6);
-                let mut px = card.rect.left + pad_x;
-                let pill_labels = card_pill_labels(note);
                 let pill_text_color = mix_color(palette.text, palette.paper, 14);
-                for (pill_idx, label) in pill_labels.iter().enumerate() {
-                    let tw = measure_text(dc, state.fonts.pill, label);
-                    let pw = tw + s(14);
-                    if px + pw > pills_max_x {
-                        if pill_idx > 0 {
-                            let rem = format!("+{}", pill_labels.len() - pill_idx);
-                            let rw = measure_text(dc, state.fonts.pill, &rem) + s(12);
-                            if px + rw <= pills_max_x + s(12) {
-                                draw_text(
-                                    dc,
-                                    state.fonts.pill,
-                                    &rem,
-                                    RECT {
-                                        left: px,
-                                        top: pill_y,
-                                        right: px + rw,
-                                        bottom: pill_y + pill_h,
-                                    },
-                                    pill_text_color,
-                                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-                                );
-                            }
-                        }
-                        break;
-                    }
+                let (pstart, pend) = state.pill_ranges[card_slot];
+                for (pr, label) in &state.pill_buf[pstart..pend] {
                     draw_text(
                         dc,
                         state.fonts.pill,
                         label,
-                        RECT {
-                            left: px,
-                            top: pill_y,
-                            right: px + pw,
-                            bottom: pill_y + pill_h,
-                        },
+                        *pr,
                         pill_text_color,
                         DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                     );
-                    px += pw + s(6);
                 }
                 draw_text(
                     dc,
@@ -4262,17 +4672,17 @@ fn render_manager_with_loader(
                     let body_color = mix_color(palette.text, palette.paper, 16);
                     let line_h = s(19).max(1);
                     for run in &prep.snippet_lines {
-                        let font = if run.highlighted {
-                            state.fonts.card_body_bold
+                        let (font, font_h) = if run.highlighted {
+                            (state.fonts.card_body_bold, state.fonts.card_body_bold_h)
                         } else {
-                            state.fonts.card_body
+                            (state.fonts.card_body, state.fonts.card_body_h)
                         };
                         let color = if run.highlighted {
                             palette.text
                         } else {
                             body_color
                         };
-                        draw_run_text(dc, font, &run.text, run.x, run.y, line_h, color);
+                        draw_run_text(dc, font, font_h, &run.text, run.x, run.y, line_h, color, &mut state.wide_buf);
                     }
                     if let Some(count_label) = &prep.match_count_label {
                         draw_text(
@@ -4290,12 +4700,17 @@ fn render_manager_with_loader(
                         );
                     }
                 } else if state.preview_lines > 0 && !note.preview.is_empty() {
-                    // Card Body Preview (wrapped up to max allowed lines with ellipsis on overflow)
+                    // Card Body Preview using wrapped line ranges cached during layout.
                     let body_color = mix_color(palette.text, palette.paper, 16);
-                    draw_preview(
+                    let cached = l
+                        .preview_ranges
+                        .get(card.visible_idx)
+                        .map(|&(start, end)| &l.preview_lines[start as usize..end as usize]);
+                    draw_preview_cached(
                         dc,
                         state.fonts.card_body,
                         &note.preview,
+                        cached,
                         RECT {
                             left: card.rect.left + pad_x,
                             top: card.rect.top + s(66),
@@ -4304,7 +4719,7 @@ fn render_manager_with_loader(
                         },
                         body_color,
                         dpi,
-                        usize::from(state.preview_lines),
+                        &mut state.wide_buf,
                     );
                 }
             }
@@ -4314,25 +4729,27 @@ fn render_manager_with_loader(
         }
 
         // Status bar text & action pills
-        let status_text = format_footer_status(
-            state.visible.len(),
-            state.scope_total,
-            state.selected.len(),
-            state.query.is_active(),
-        );
-        draw_text(
-            dc,
-            state.fonts.small,
-            &status_text,
-            RECT {
-                left: l.status_rect.left + s(14),
-                top: l.status_rect.top,
-                right: l.resize_grip.left - s(8),
-                bottom: l.status_rect.bottom,
-            },
-            rgb(198, 198, 206),
-            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-        );
+        if rects_intersect(l.status_rect, clip) {
+            let status_text = format_footer_status(
+                state.visible.len(),
+                state.scope_total,
+                state.selected.len(),
+                state.query.is_active(),
+            );
+            draw_text(
+                dc,
+                state.fonts.small,
+                &status_text,
+                RECT {
+                    left: l.status_rect.left + s(14),
+                    top: l.status_rect.top,
+                    right: l.resize_grip.left - s(8),
+                    bottom: l.status_rect.bottom,
+                },
+                rgb(198, 198, 206),
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+        }
 
         unsafe {
             RestoreDC(dc, saved);
@@ -4342,18 +4759,19 @@ fn render_manager_with_loader(
                 GdiFlush();
             }
             let marquee = marquee_client_rect(&state.layout, state.grid_scroll, drag);
+            state.last_marquee_rect = Some(marquee);
             let pixels = state.buffer.pixels();
-            draw_selection_marquee(pixels, width, height, state.layout.grid_rect, marquee);
+            draw_selection_marquee(
+                pixels,
+                width,
+                height,
+                intersect_rect(state.layout.grid_rect, clip),
+                marquee,
+            );
+        } else {
+            state.last_marquee_rect = None;
         }
-        state.buffer.end(target, width, height);
-}
-
-fn card_pill_labels(note: &NoteEntry) -> Vec<String> {
-    if note.tags.is_empty() {
-        vec!["#untagged".to_owned()]
-    } else {
-        note.tags.iter().map(|t| format!("#{t}")).collect()
-    }
+        state.buffer.end_rect(target, clip);
 }
 
 fn is_dark(color: u32) -> bool {
@@ -4376,17 +4794,33 @@ fn measure_selected_text(dc: HDC, wide_buf: &mut Vec<u16>, text: &str) -> i32 {
     size.cx
 }
 
+fn with_wide<R>(text: &str, action: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; 256];
+    if text.len() <= stack.len() {
+        let mut len = 0usize;
+        for unit in text.encode_utf16() {
+            stack[len] = unit;
+            len += 1;
+        }
+        return action(&stack[..len]);
+    }
+    let heap: Vec<u16> = text.encode_utf16().collect();
+    action(&heap)
+}
+
 fn measure_text(dc: HDC, font: HFONT, text: &str) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let mut wide_buf = Vec::new();
-    unsafe {
-        let prev = SelectObject(dc, font);
-        let width = measure_selected_text(dc, &mut wide_buf, text);
-        SelectObject(dc, prev);
-        width
-    }
+    with_wide(text, |units| {
+        let mut size = SIZE::default();
+        unsafe {
+            let prev = SelectObject(dc, font);
+            GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+            SelectObject(dc, prev);
+        }
+        size.cx
+    })
 }
 
 struct ScreenDc(HDC);
@@ -4416,7 +4850,12 @@ fn compute_card_heights(
     preview_avail_w: i32,
     max_lines: u8,
     dpi: u32,
+    out_lines: &mut Vec<CachedPreviewLine>,
+    out_ranges: &mut Vec<(u32, u32)>,
+    wide_buf: &mut Vec<u16>,
 ) -> Vec<i32> {
+    out_lines.clear();
+    out_ranges.clear();
     if query.has_positives() {
         let windows: Vec<Option<String>> = visible
             .iter()
@@ -4431,7 +4870,6 @@ fn compute_card_heights(
         } else {
             null_mut()
         };
-        let mut wide_buf = Vec::new();
         let safe_w = (preview_avail_w * 88 / 100).max(1);
         let heights = windows
             .into_iter()
@@ -4442,7 +4880,7 @@ fn compute_card_heights(
                         3
                     } else {
                         count_preview_lines(&text, safe_w, 3, &mut |s| {
-                            measure_selected_text(dc, &mut wide_buf, s)
+                            measure_selected_text(dc, wide_buf, s)
                         })
                         .clamp(1, 3)
                     };
@@ -4472,20 +4910,40 @@ fn compute_card_heights(
     } else {
         null_mut()
     };
-    let mut wide_buf = Vec::new();
+    let cap = usize::from(max_lines);
+    out_ranges.reserve(visible.len());
     let heights = visible
         .iter()
         .map(|&idx| {
-            let preview = notes[idx].preview.trim();
-            let lines = if preview.is_empty() {
+            let full = notes[idx].preview.as_str();
+            let trimmed = full.trim();
+            let base_offset = trimmed.as_ptr() as usize - full.as_ptr() as usize;
+            let start_idx = out_lines.len() as u32;
+            let lines = if trimmed.is_empty() {
                 0
             } else if max_lines == 1 || dc.is_null() {
+                out_lines.push(CachedPreviewLine {
+                    start: base_offset as u32,
+                    end: (base_offset + trimmed.len()) as u32,
+                    ellipsis: true,
+                });
                 1
             } else {
-                count_preview_lines(preview, preview_avail_w, max_lines, &mut |s| {
-                    measure_selected_text(dc, &mut wide_buf, s)
-                })
+                let segs = plan_preview_lines(trimmed, preview_avail_w, cap, cap, |s| {
+                    measure_selected_text(dc, wide_buf, s)
+                });
+                let count = segs.len() as u8;
+                for seg in segs {
+                    let seg_offset = seg.text.as_ptr() as usize - full.as_ptr() as usize;
+                    out_lines.push(CachedPreviewLine {
+                        start: seg_offset as u32,
+                        end: (seg_offset + seg.text.len()) as u32,
+                        ellipsis: seg.ellipsis,
+                    });
+                }
+                count
             };
+            out_ranges.push((start_idx, out_lines.len() as u32));
             card_height(lines, dpi)
         })
         .collect();
@@ -4607,19 +5065,18 @@ fn draw_text(dc: HDC, font: HFONT, text: &str, mut rect: RECT, color: u32, flags
     if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
-    let mut wide_text: Vec<u16> = text.encode_utf16().collect();
-    unsafe {
+    with_wide(text, |units| unsafe {
         let prev = SelectObject(dc, font);
         SetTextColor(dc, color);
         DrawTextW(
             dc,
-            wide_text.as_mut_ptr(),
-            wide_text.len() as i32,
+            units.as_ptr(),
+            units.len() as i32,
             &mut rect,
             flags,
         );
         SelectObject(dc, prev);
-    }
+    });
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4708,52 +5165,62 @@ fn plan_preview_lines<'a>(
     out
 }
 
-fn draw_preview(
+fn draw_preview_cached(
     dc: HDC,
     font: HFONT,
     text: &str,
+    cached_lines: Option<&[CachedPreviewLine]>,
     rect: RECT,
     color: u32,
     dpi: u32,
-    max_lines: usize,
+    wide_buf: &mut Vec<u16>,
 ) {
-    if max_lines == 0 || text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+    let Some(lines) = cached_lines else {
+        return;
+    };
+    if lines.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
-    let avail_w = rect.right - rect.left;
     let line_h = scale(19, dpi).max(1);
-    let segments = plan_preview_lines(text, avail_w, max_lines, max_lines, |s| {
-        measure_text(dc, font, s)
-    });
-    for (idx, seg) in segments.into_iter().enumerate() {
+    let prev = unsafe { SelectObject(dc, font) };
+    unsafe {
+        SetTextColor(dc, color);
+    }
+    for (idx, line) in lines.iter().enumerate() {
         let top = rect.top + idx as i32 * line_h;
         if top >= rect.bottom {
             break;
         }
         let clipped_here = top + line_h >= rect.bottom;
-        let flags = DT_SINGLELINE
-            | DT_LEFT
-            | DT_NOPREFIX
-            | if seg.ellipsis || clipped_here {
-                DT_END_ELLIPSIS
-            } else {
-                0
-            };
-        draw_text(
-            dc,
-            font,
-            seg.text,
-            RECT {
+        let seg_text = &text[line.start as usize..line.end as usize];
+        wide_buf.clear();
+        wide_buf.extend(seg_text.encode_utf16());
+        if !line.ellipsis && !clipped_here {
+            unsafe {
+                TextOutW(dc, rect.left, top, wide_buf.as_ptr(), wide_buf.len() as i32);
+            }
+        } else {
+            let mut line_rect = RECT {
                 top,
                 bottom: (top + line_h).min(rect.bottom),
                 ..rect
-            },
-            color,
-            flags,
-        );
+            };
+            unsafe {
+                DrawTextW(
+                    dc,
+                    wide_buf.as_ptr(),
+                    wide_buf.len() as i32,
+                    &mut line_rect,
+                    DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+        }
         if clipped_here {
             break;
         }
+    }
+    unsafe {
+        SelectObject(dc, prev);
     }
 }
 
@@ -4764,22 +5231,28 @@ fn to_dib_pixel(color: u32) -> u32 {
     0xff00_0000 | (r << 16) | (g << 8) | b
 }
 
-fn blend_dib(dst: u32, r: u32, g: u32, b: u32, alpha: f32) -> u32 {
-    let a = alpha.clamp(0.0, 1.0);
-    if a <= 0.0 {
+#[inline(always)]
+fn blend_dib_fast(dst: u32, r: u32, g: u32, b: u32, a: u32) -> u32 {
+    if a == 0 {
         return dst;
     }
-    if a >= 1.0 {
+    if a >= 255 {
         return 0xff00_0000 | (r << 16) | (g << 8) | b;
     }
-    let dr = ((dst >> 16) & 0xff) as f32;
-    let dg = ((dst >> 8) & 0xff) as f32;
-    let db = (dst & 0xff) as f32;
-    let inv = 1.0 - a;
-    let nr = (r as f32 * a + dr * inv + 0.5).clamp(0.0, 255.0) as u32;
-    let ng = (g as f32 * a + dg * inv + 0.5).clamp(0.0, 255.0) as u32;
-    let nb = (b as f32 * a + db * inv + 0.5).clamp(0.0, 255.0) as u32;
+    let inv = 255 - a;
+    let rt = r * a + ((dst >> 16) & 0xff) * inv + 128;
+    let nr = (rt + (rt >> 8)) >> 8;
+    let gt = g * a + ((dst >> 8) & 0xff) * inv + 128;
+    let ng = (gt + (gt >> 8)) >> 8;
+    let bt = b * a + (dst & 0xff) * inv + 128;
+    let nb = (bt + (bt >> 8)) >> 8;
     0xff00_0000 | (nr << 16) | (ng << 8) | nb
+}
+
+#[cfg(test)]
+fn blend_dib(dst: u32, r: u32, g: u32, b: u32, alpha: f32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    blend_dib_fast(dst, r, g, b, a)
 }
 
 fn draw_selection_marquee(
@@ -4799,15 +5272,31 @@ fn draw_selection_marquee(
     let r_ch = CARD_SEL_RING & 0xff;
     let g_ch = (CARD_SEL_RING >> 8) & 0xff;
     let b_ch = (CARD_SEL_RING >> 16) & 0xff;
+    let edge_a = 217u32; // round(0.85 * 255)
+    let fill_a = 46u32; // round(0.18 * 255)
     let stride = width as usize;
+    let left_edge = x0 == rect.left;
+    let right_edge = x1 == rect.right;
+    let mid_x0 = (x0 + i32::from(left_edge)) as usize;
+    let mid_x1 = (x1 - i32::from(right_edge)).max(x0 + i32::from(left_edge)) as usize;
     for y in y0..y1 {
         let row = y as usize * stride;
-        let on_h_edge = y == rect.top || y == rect.bottom - 1;
-        for x in x0..x1 {
-            let on_edge = on_h_edge || x == rect.left || x == rect.right - 1;
-            let alpha = if on_edge { 0.85 } else { 0.18 };
-            let idx = row + x as usize;
-            pixels[idx] = blend_dib(pixels[idx], r_ch, g_ch, b_ch, alpha);
+        if y == rect.top || y == rect.bottom - 1 {
+            for px in &mut pixels[row + x0 as usize..row + x1 as usize] {
+                *px = blend_dib_fast(*px, r_ch, g_ch, b_ch, edge_a);
+            }
+        } else {
+            if left_edge {
+                let idx = row + x0 as usize;
+                pixels[idx] = blend_dib_fast(pixels[idx], r_ch, g_ch, b_ch, edge_a);
+            }
+            for px in &mut pixels[row + mid_x0..row + mid_x1] {
+                *px = blend_dib_fast(*px, r_ch, g_ch, b_ch, fill_a);
+            }
+            if right_edge && x1 - 1 > x0 {
+                let idx = row + (x1 - 1) as usize;
+                pixels[idx] = blend_dib_fast(pixels[idx], r_ch, g_ch, b_ch, edge_a);
+            }
         }
     }
 }
@@ -4826,6 +5315,35 @@ fn fill_rect_px(pixels: &mut [u32], width: i32, height: i32, rect: RECT, color: 
         let row = y as usize * w;
         pixels[row + x0 as usize..row + x1 as usize].fill(dib);
     }
+}
+
+#[inline(always)]
+fn blend_round_px(
+    dst: u32,
+    dist: f32,
+    fr: u32,
+    fg: u32,
+    fb: u32,
+    border_info: Option<(u32, u32, u32, f32)>,
+) -> u32 {
+    let outer_cov = (0.5 - dist).clamp(0.0, 1.0);
+    if outer_cov <= 0.0 {
+        return dst;
+    }
+    let mut out = dst;
+    if let Some((br, bg, bb, bt)) = border_info {
+        let inner_cov = (0.5 - (dist + bt)).clamp(0.0, 1.0);
+        if inner_cov > 0.0 {
+            out = blend_dib_fast(out, fr, fg, fb, (inner_cov * 255.0 + 0.5) as u32);
+        }
+        let ring_cov = (outer_cov - inner_cov).max(0.0);
+        if ring_cov > 0.0 {
+            out = blend_dib_fast(out, br, bg, bb, (ring_cov * 255.0 + 0.5) as u32);
+        }
+    } else {
+        out = blend_dib_fast(out, fr, fg, fb, (outer_cov * 255.0 + 0.5) as u32);
+    }
+    out
 }
 
 fn fill_round_rect_px(
@@ -4869,11 +5387,11 @@ fn fill_round_rect_px(
     let border_info = border.map(|(c, t)| (c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, t));
 
     let border_t = border_info.map_or(0.0, |(_, _, _, t)| t);
-    let inset = (r.ceil() + border_t.ceil() + 1.0) as i32;
-    let ix0 = (rect.left + inset).max(bx0);
-    let iy0 = (rect.top + inset).max(by0);
-    let ix1 = (rect.right - inset).min(bx1);
-    let iy1 = (rect.bottom - inset).min(by1);
+    let inset = (r.ceil() + border_t.ceil()).max(0.0) as i32;
+    let ix0 = (rect.left + inset).clamp(bx0, bx1);
+    let ix1 = (rect.right - inset).clamp(ix0, bx1);
+    let iy0 = (rect.top + inset).clamp(by0, by1);
+    let iy1 = (rect.bottom - inset).clamp(iy0, by1);
 
     let cx = (rect.left + rect.right) as f32 * 0.5;
     let cy = (rect.top + rect.bottom) as f32 * 0.5;
@@ -4881,48 +5399,64 @@ fn fill_round_rect_px(
     let half_h = rh * 0.5 - r;
     let stride = width as usize;
 
-    for y in by0..by1 {
+    let paint_cap_row = |pixels: &mut [u32], y: i32| {
         let row = y as usize * stride;
-        let py = y as f32 + 0.5;
-        let dy = (py - cy).abs() - half_h;
-        let inside_inner_y = y >= iy0 && y < iy1;
-
-        for x in bx0..bx1 {
-            if inside_inner_y && x == ix0 && ix0 < ix1 {
-                pixels[row + ix0 as usize..row + ix1 as usize].fill(fill_dib);
-                // Jump over interior span directly handled above.
-                continue;
-            }
-            if inside_inner_y && x > ix0 && x < ix1 {
-                continue;
-            }
-            let px = x as f32 + 0.5;
-            let dx = (px - cx).abs() - half_w;
-            let dist = if dx > 0.0 && dy > 0.0 {
-                (dx * dx + dy * dy).sqrt() - r
+        let dy = (y as f32 + 0.5 - cy).abs() - half_h;
+        let dy_pos = dy > 0.0;
+        let dy_sq = dy * dy;
+        for x in bx0..ix0 {
+            let dx = (x as f32 + 0.5 - cx).abs() - half_w;
+            let dist = if dx > 0.0 && dy_pos {
+                (dx * dx + dy_sq).sqrt() - r
             } else {
                 dx.max(dy) - r
             };
-            let outer_cov = (0.5 - dist).clamp(0.0, 1.0);
-            if outer_cov <= 0.0 {
-                continue;
-            }
             let idx = row + x as usize;
-            let mut out = pixels[idx];
-            if let Some((br, bg, bb, bt)) = border_info {
-                let inner_cov = (0.5 - (dist + bt)).clamp(0.0, 1.0);
-                if inner_cov > 0.0 {
-                    out = blend_dib(out, fr, fg, fb, inner_cov);
-                }
-                let ring_cov = (outer_cov - inner_cov).max(0.0);
-                if ring_cov > 0.0 {
-                    out = blend_dib(out, br, bg, bb, ring_cov);
-                }
-            } else {
-                out = blend_dib(out, fr, fg, fb, outer_cov);
-            }
-            pixels[idx] = out;
+            pixels[idx] = blend_round_px(pixels[idx], dist, fr, fg, fb, border_info);
         }
+        if ix0 < ix1 {
+            let dist = dy - r;
+            if dist <= -border_t - 0.5 {
+                pixels[row + ix0 as usize..row + ix1 as usize].fill(fill_dib);
+            } else if dist < 0.5 {
+                for px in &mut pixels[row + ix0 as usize..row + ix1 as usize] {
+                    *px = blend_round_px(*px, dist, fr, fg, fb, border_info);
+                }
+            }
+        }
+        for x in ix1..bx1 {
+            let dx = (x as f32 + 0.5 - cx).abs() - half_w;
+            let dist = if dx > 0.0 && dy_pos {
+                (dx * dx + dy_sq).sqrt() - r
+            } else {
+                dx.max(dy) - r
+            };
+            let idx = row + x as usize;
+            pixels[idx] = blend_round_px(pixels[idx], dist, fr, fg, fb, border_info);
+        }
+    };
+
+    for y in by0..iy0 {
+        paint_cap_row(pixels, y);
+    }
+    for y in iy0..iy1 {
+        let row = y as usize * stride;
+        for x in bx0..ix0 {
+            let dx = (x as f32 + 0.5 - cx).abs() - half_w;
+            let idx = row + x as usize;
+            pixels[idx] = blend_round_px(pixels[idx], dx - r, fr, fg, fb, border_info);
+        }
+        if ix0 < ix1 {
+            pixels[row + ix0 as usize..row + ix1 as usize].fill(fill_dib);
+        }
+        for x in ix1..bx1 {
+            let dx = (x as f32 + 0.5 - cx).abs() - half_w;
+            let idx = row + x as usize;
+            pixels[idx] = blend_round_px(pixels[idx], dx - r, fr, fg, fb, border_info);
+        }
+    }
+    for y in iy1..by1 {
+        paint_cap_row(pixels, y);
     }
 }
 
@@ -4952,18 +5486,27 @@ fn draw_resize_dots(pixels: &mut [u32], width: i32, height: i32, grip: RECT, dpi
     }
 }
 
-fn draw_run_text(dc: HDC, font: HFONT, text: &str, x: i32, top: i32, line_h: i32, color: u32) {
+fn draw_run_text(
+    dc: HDC,
+    font: HFONT,
+    font_h: i32,
+    text: &str,
+    x: i32,
+    top: i32,
+    line_h: i32,
+    color: u32,
+    wide_buf: &mut Vec<u16>,
+) {
     if text.is_empty() {
         return;
     }
-    let wide_text: Vec<u16> = text.encode_utf16().collect();
+    wide_buf.clear();
+    wide_buf.extend(text.encode_utf16());
+    let y = top + (line_h - font_h) / 2;
     unsafe {
         let prev = SelectObject(dc, font);
-        let mut tm = TEXTMETRICW::default();
-        GetTextMetricsW(dc, &mut tm);
-        let y = top + (line_h - tm.tmHeight) / 2;
         SetTextColor(dc, color);
-        TextOutW(dc, x, y, wide_text.as_ptr(), wide_text.len() as i32);
+        TextOutW(dc, x, y, wide_buf.as_ptr(), wide_buf.len() as i32);
         SelectObject(dc, prev);
     }
 }
@@ -4974,11 +5517,11 @@ fn highlight_tint(paper: u32) -> (u32, u32, u32, f32) {
     let g = (paper >> 8) & 0xff;
     let b = (paper >> 16) & 0xff;
     if is_dark(paper) {
-        let close = (r as i32 - 95).abs() + (g as i32 - 80).abs() + (b as i32 - 47).abs() < 80;
+        let close = (r as i32 - 80).abs() + (g as i32 - 70).abs() + (b as i32 - 48).abs() < 75;
         if close {
-            (255, 255, 255, 0.24)
+            (255, 255, 255, 0.22)
         } else {
-            (245, 185, 55, 0.28)
+            (245, 190, 68, 0.20)
         }
     } else {
         let close = (r as i32 - 230).abs() + (g as i32 - 145).abs() + (b as i32 - 10).abs() < 95;
@@ -5007,6 +5550,10 @@ fn tint_round_rect_px(
     if rw <= 0.0 || rh <= 0.0 || alpha <= 0.0 {
         return;
     }
+    let a255 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    if a255 == 0 {
+        return;
+    }
     let r = radius.min(rw * 0.5).min(rh * 0.5).max(0.0);
     let (bx0, by0, bx1, by1) = match clip {
         Some(c) => (
@@ -5025,30 +5572,103 @@ fn tint_round_rect_px(
     if bx0 >= bx1 || by0 >= by1 {
         return;
     }
+    let inset = (r.ceil() + 0.5) as i32;
+    let ix0 = (rect.left + inset).clamp(bx0, bx1);
+    let ix1 = (rect.right - inset).clamp(ix0, bx1);
+    let iy0 = (rect.top + inset).clamp(by0, by1);
+    let iy1 = (rect.bottom - inset).clamp(iy0, by1);
+
     let cx = (rect.left + rect.right) as f32 * 0.5;
     let cy = (rect.top + rect.bottom) as f32 * 0.5;
     let half_w = rw * 0.5 - r;
     let half_h = rh * 0.5 - r;
     let stride = width as usize;
 
-    for y in by0..by1 {
+    let tint_cap_row = |pixels: &mut [u32], y: i32| {
         let row = y as usize * stride;
-        let py = y as f32 + 0.5;
-        let dy = (py - cy).abs() - half_h;
-        for x in bx0..bx1 {
-            let px = x as f32 + 0.5;
-            let dx = (px - cx).abs() - half_w;
-            let dist = if dx > 0.0 && dy > 0.0 {
-                (dx * dx + dy * dy).sqrt() - r
+        let dy = (y as f32 + 0.5 - cy).abs() - half_h;
+        let dy_pos = dy > 0.0;
+        let dy_sq = dy * dy;
+        for x in bx0..ix0 {
+            let dx = (x as f32 + 0.5 - cx).abs() - half_w;
+            let dist = if dx > 0.0 && dy_pos {
+                (dx * dx + dy_sq).sqrt() - r
             } else {
                 dx.max(dy) - r
             };
             let cov = (0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
                 let idx = row + x as usize;
-                pixels[idx] = blend_dib(pixels[idx], r_ch, g_ch, b_ch, alpha * cov);
+                let ca = (alpha * cov * 255.0 + 0.5) as u32;
+                pixels[idx] = blend_dib_fast(pixels[idx], r_ch, g_ch, b_ch, ca);
             }
         }
+        if ix0 < ix1 {
+            let cov = (0.5 - (dy - r)).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let ca = if cov >= 1.0 {
+                    a255
+                } else {
+                    (alpha * cov * 255.0 + 0.5) as u32
+                };
+                for px in &mut pixels[row + ix0 as usize..row + ix1 as usize] {
+                    *px = blend_dib_fast(*px, r_ch, g_ch, b_ch, ca);
+                }
+            }
+        }
+        for x in ix1..bx1 {
+            let dx = (x as f32 + 0.5 - cx).abs() - half_w;
+            let dist = if dx > 0.0 && dy_pos {
+                (dx * dx + dy_sq).sqrt() - r
+            } else {
+                dx.max(dy) - r
+            };
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = row + x as usize;
+                let ca = (alpha * cov * 255.0 + 0.5) as u32;
+                pixels[idx] = blend_dib_fast(pixels[idx], r_ch, g_ch, b_ch, ca);
+            }
+        }
+    };
+
+    for y in by0..iy0 {
+        tint_cap_row(pixels, y);
+    }
+    for y in iy0..iy1 {
+        let row = y as usize * stride;
+        for x in bx0..ix0 {
+            let dx = (x as f32 + 0.5 - cx).abs() - half_w;
+            let cov = (0.5 - (dx - r)).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = row + x as usize;
+                let ca = if cov >= 1.0 {
+                    a255
+                } else {
+                    (alpha * cov * 255.0 + 0.5) as u32
+                };
+                pixels[idx] = blend_dib_fast(pixels[idx], r_ch, g_ch, b_ch, ca);
+            }
+        }
+        for px in &mut pixels[row + ix0 as usize..row + ix1 as usize] {
+            *px = blend_dib_fast(*px, r_ch, g_ch, b_ch, a255);
+        }
+        for x in ix1..bx1 {
+            let dx = (x as f32 + 0.5 - cx).abs() - half_w;
+            let cov = (0.5 - (dx - r)).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = row + x as usize;
+                let ca = if cov >= 1.0 {
+                    a255
+                } else {
+                    (alpha * cov * 255.0 + 0.5) as u32
+                };
+                pixels[idx] = blend_dib_fast(pixels[idx], r_ch, g_ch, b_ch, ca);
+            }
+        }
+    }
+    for y in iy1..by1 {
+        tint_cap_row(pixels, y);
     }
 }
 
@@ -5197,7 +5817,7 @@ struct StyledButton {
     hover: bool,
     tracking: bool,
     buffer: BackBuffer,
-    fonts: ManagerFonts,
+    font: ControlFont,
 }
 
 struct StyledCheckbox {
@@ -5206,7 +5826,7 @@ struct StyledCheckbox {
     hover: bool,
     tracking: bool,
     buffer: BackBuffer,
-    fonts: ManagerFonts,
+    font: ControlFont,
     icons: Icons,
 }
 
@@ -5218,6 +5838,10 @@ fn subclass_button(hwnd: HWND, tone: ButtonTone, bg_around: u32) {
     if hwnd.is_null() {
         return;
     }
+    let weight = match tone {
+        ButtonTone::Primary | ButtonTone::Danger => 600,
+        ButtonTone::Secondary => 400,
+    };
     unsafe {
         let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if orig == 0 {
@@ -5230,7 +5854,7 @@ fn subclass_button(hwnd: HWND, tone: ButtonTone, bg_around: u32) {
             hover: false,
             tracking: false,
             buffer: BackBuffer::default(),
-            fonts: ManagerFonts::default(),
+            font: ControlFont::new(weight),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, styled_button_proc as *const () as isize);
@@ -5329,11 +5953,7 @@ unsafe extern "system" fn styled_button_proc(
                 let hover = state.hover;
                 let tone = state.tone;
                 let bg_around = state.bg_around;
-                state.fonts.ensure(dpi);
-                let font = match tone {
-                    ButtonTone::Primary | ButtonTone::Danger => state.fonts.ui_semibold,
-                    ButtonTone::Secondary => state.fonts.ui,
-                };
+                let font = state.font.get(dpi);
                 if let Some(dc) = state.buffer.begin(target, width, height) {
                     let (fill, border, text_color) = if !enabled {
                         (rgb(42, 42, 47), rgb(56, 56, 62), TEXT_DIM)
@@ -5451,7 +6071,7 @@ fn subclass_checkbox(hwnd: HWND, bg_around: u32) {
             hover: false,
             tracking: false,
             buffer: BackBuffer::default(),
-            fonts: ManagerFonts::default(),
+            font: ControlFont::new(400),
             icons: Icons::default(),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -5555,8 +6175,7 @@ unsafe extern "system" fn styled_checkbox_proc(
                 let mut state = unsafe { (*ptr).borrow_mut() };
                 let hover = state.hover && enabled;
                 let bg_around = state.bg_around;
-                state.fonts.ensure(dpi);
-                let font = state.fonts.ui;
+                let font = state.font.get(dpi);
                 if let Some(dc) = state.buffer.begin(target, width, height) {
                     let box_sz = s(18);
                     let box_top = (height - box_sz) / 2;
@@ -7796,6 +8415,7 @@ mod tests {
             screen,
             860,
             600,
+            RECT { left: 0, top: 0, right: 860, bottom: 600 },
             96,
             true,
             true,
@@ -7813,6 +8433,7 @@ mod tests {
             screen,
             860,
             600,
+            RECT { left: 0, top: 0, right: 860, bottom: 600 },
             96,
             true,
             true,
@@ -7903,6 +8524,7 @@ mod tests {
                 screen,
                 860,
                 600,
+                RECT { left: 0, top: 0, right: 860, bottom: 600 },
                 96,
                 true,
                 true,
@@ -8567,7 +9189,17 @@ mod tests {
 
         // 2. Rendering draws the translucent marquee border/fill inside grid_rect.
         let screen = unsafe { GetDC(null_mut()) };
-        render_manager_with_loader(&mut state, screen, 860, 600, 96, false, false, &mut |_| None);
+        render_manager_with_loader(
+            &mut state,
+            screen,
+            860,
+            600,
+            RECT { left: 0, top: 0, right: 860, bottom: 600 },
+            96,
+            false,
+            false,
+            &mut |_| None,
+        );
         let marquee_client =
             marquee_client_rect(&state.layout, state.grid_scroll, state.drag_select.as_ref().unwrap());
         let bg_canvas_dib = to_dib_pixel(BG_CANVAS);
