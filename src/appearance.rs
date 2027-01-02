@@ -280,7 +280,7 @@ pub fn open(note: HWND, dpi: u32, anchor: RECT, color: u32, opacity: u8) {
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
+            CLEARTYPE_NATURAL_QUALITY,
             DEFAULT_PITCH as u32,
             w!("Segoe UI"),
         )

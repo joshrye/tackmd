@@ -763,7 +763,7 @@ impl Fonts {
                 DEFAULT_CHARSET as u32,
                 OUT_DEFAULT_PRECIS as u32,
                 CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
+                CLEARTYPE_NATURAL_QUALITY,
                 DEFAULT_PITCH as u32,
                 face,
             )
